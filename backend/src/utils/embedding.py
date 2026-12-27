@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 _MISTRAL_EMBEDDINGS_URL = "https://api.mistral.ai/v1/embeddings"
 
-_MAX_BATCH_CHUNKS = 32
-_MAX_BATCH_CHARS = 18000
+_GEMINI_MAX_BATCH_CHUNKS = 100
+_GEMINI_MAX_BATCH_CHARS = 60000
+_MISTRAL_MAX_BATCH_CHUNKS = 32
+_MISTRAL_MAX_BATCH_CHARS = 18000
 _RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RETRY_WAIT_SECONDS = 10.0
 
@@ -75,7 +77,9 @@ def _get_http_client(provider: str) -> httpx.Client:
     return client
 
 
-def _build_batches(texts: list[str]) -> list[list[str]]:
+def _build_batches(texts: list[str], provider: str = AI_PROVIDER) -> list[list[str]]:
+    max_chunks = _GEMINI_MAX_BATCH_CHUNKS if provider == "gemini" else _MISTRAL_MAX_BATCH_CHUNKS
+    max_chars = _GEMINI_MAX_BATCH_CHARS if provider == "gemini" else _MISTRAL_MAX_BATCH_CHARS
     batches: list[list[str]] = []
     current_batch: list[str] = []
     current_chars = 0
@@ -83,8 +87,8 @@ def _build_batches(texts: list[str]) -> list[list[str]]:
     for text in texts:
         text_len = len(text)
         if current_batch and (
-            len(current_batch) >= _MAX_BATCH_CHUNKS
-            or current_chars + text_len > _MAX_BATCH_CHARS
+            len(current_batch) >= max_chunks
+            or current_chars + text_len > max_chars
         ):
             batches.append(current_batch)
             current_batch = []
@@ -270,8 +274,8 @@ def create_embeddings(chunks: list[str]) -> list[list[float]]:
         return []
 
     all_embeddings: list[list[float]] = []
-    # Sequential batches keep free-tier rate limits happy
-    for batch in _build_batches(chunks):
+    # Larger Gemini batches (up to 100 chunks) cut HTTP round trips by 2-3x while staying rate-limit friendly
+    for batch in _build_batches(chunks, provider=AI_PROVIDER):
         if AI_PROVIDER == "gemini":
             all_embeddings.extend(_embed_batch_gemini(batch, task_type="RETRIEVAL_DOCUMENT"))
         else:

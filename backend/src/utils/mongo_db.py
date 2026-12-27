@@ -11,6 +11,7 @@ from src.config import MONGODB_DB_NAME, MONGODB_URI, MONGODB_VECTOR_INDEX
 
 _client: MongoClient | None = None
 _indexes_initialized = False
+_legacy_migrated_users: set[str] = set()
 
 
 def _utc_now() -> datetime:
@@ -410,6 +411,39 @@ def find_document_by_hash(
     return _serialize_document(doc) if doc else None
 
 
+def store_pdf_file_gridfs(
+    user_id: str,
+    chat_id: str,
+    pdf_id: str,
+    filename: str,
+    file_bytes: bytes,
+):
+    """Uploads raw PDF bytes into GridFS so it can run in parallel with embeddings."""
+    db = get_db()
+    fs = _get_gridfs(db)
+    return fs.put(
+        file_bytes,
+        filename=filename,
+        content_type="application/pdf",
+        metadata={
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "pdf_id": pdf_id,
+            "filename": filename,
+        },
+    )
+
+
+def delete_gridfs_by_id(gridfs_id: Any) -> None:
+    if gridfs_id is None:
+        return
+    try:
+        db = get_db()
+        _get_gridfs(db).delete(gridfs_id)
+    except Exception:
+        pass
+
+
 def store_document_and_chunks(
     user_id: str,
     pdf_id: str,
@@ -421,11 +455,13 @@ def store_document_and_chunks(
     embeddings: list[list[float]],
     chat_id: str | None = None,
     file_bytes: bytes | None = None,
+    gridfs_id: Any = None,
 ) -> dict[str, Any]:
     db = get_db()
     now = _utc_now()
     scoped_chat_id = (chat_id or pdf_id).strip()
-    stored_gridfs_id = None
+    stored_gridfs_id = gridfs_id
+    has_file = gridfs_id is not None
 
     document = {
         "user_id": user_id,
@@ -436,8 +472,8 @@ def store_document_and_chunks(
         "page_count": page_count,
         "chunk_count": len(chunk_records),
         "content_hash": content_hash,
-        "has_file": False,
-        "status": "processing",
+        "has_file": has_file,
+        "status": "ready" if not file_bytes else "processing",
         "legacy_chat_migrated": True,
         "created_at": now,
         "updated_at": now,
@@ -445,19 +481,11 @@ def store_document_and_chunks(
     db["documents"].insert_one(document)
 
     try:
-        if file_bytes:
-            fs = _get_gridfs(db)
-            stored_gridfs_id = fs.put(
-                file_bytes,
-                filename=filename,
-                content_type="application/pdf",
-                metadata={
-                    "user_id": user_id,
-                    "chat_id": scoped_chat_id,
-                    "pdf_id": pdf_id,
-                    "filename": filename,
-                },
+        if file_bytes and stored_gridfs_id is None:
+            stored_gridfs_id = store_pdf_file_gridfs(
+                user_id, scoped_chat_id, pdf_id, filename, file_bytes
             )
+            has_file = True
             document["has_file"] = True
 
         chunk_docs = [
@@ -475,18 +503,16 @@ def store_document_and_chunks(
         if chunk_docs:
             db["chunks"].insert_many(chunk_docs)
 
-        db["documents"].update_one(
-            {"pdf_id": pdf_id, "user_id": user_id},
-            {"$set": {"status": "ready", "has_file": document["has_file"], "updated_at": _utc_now()}},
-        )
-        document["status"] = "ready"
+        if document["status"] != "ready":
+            db["documents"].update_one(
+                {"pdf_id": pdf_id, "user_id": user_id},
+                {"$set": {"status": "ready", "has_file": has_file, "updated_at": _utc_now()}},
+            )
+            document["status"] = "ready"
     except Exception:
         # Roll back partial document/chunks/GridFS file so no broken record remains
-        if stored_gridfs_id is not None:
-            try:
-                _get_gridfs(db).delete(stored_gridfs_id)
-            except Exception:
-                pass
+        if stored_gridfs_id is not None and gridfs_id is None:
+            delete_gridfs_by_id(stored_gridfs_id)
         db["chunks"].delete_many({"pdf_id": pdf_id, "user_id": user_id})
         db["documents"].delete_one({"pdf_id": pdf_id, "user_id": user_id})
         raise
@@ -680,7 +706,9 @@ def _serialize_chat(
 
 
 def _ensure_legacy_chats_for_user(user_id: str) -> None:
-    """Lazily promotes pre-existing single-PDF documents into `chats` once without resurrecting deleted chats."""
+    """Lazily promotes pre-existing single-PDF documents into `chats` once per user without resurrecting deleted chats."""
+    if user_id in _legacy_migrated_users:
+        return
     db = get_db()
     legacy_docs = list(
         db["documents"].find(
@@ -724,6 +752,7 @@ def _ensure_legacy_chats_for_user(user_id: str) -> None:
             {"pdf_id": pdf_id, "user_id": user_id},
             {"$set": doc_update},
         )
+    _legacy_migrated_users.add(user_id)
 
 
 def _get_documents_map(

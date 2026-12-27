@@ -2,6 +2,7 @@ import hashlib
 import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile, status
@@ -11,10 +12,11 @@ from src.config import MAX_PDFS_PER_USER, MAX_UPLOAD_SIZE_MB, MAX_USER_STORAGE_M
 from src.utils.embedding import EmbeddingServiceError, create_embeddings
 from src.utils.mongo_db import (
     create_chat,
+    delete_gridfs_by_id,
     find_document_by_hash,
-    get_chat,
     get_user_storage_usage,
     store_document_and_chunks,
+    store_pdf_file_gridfs,
 )
 from src.utils.pdf_reader import extract_pages_from_pdf, is_valid_pdf_header
 from src.utils.text_chunker import chunk_pages
@@ -124,8 +126,28 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             detail="Could not extract text chunks from this PDF.",
         )
 
+    pdf_id = str(uuid.uuid4())
+    safe_filename = _sanitize_filename(file.filename)
+    gridfs_id = None
+
+    # Upload raw PDF to GridFS and generate Gemini embeddings IN PARALLEL to hide GridFS latency
     try:
-        embeddings = create_embeddings([record["text"] for record in chunk_records])
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            gridfs_future = executor.submit(
+                store_pdf_file_gridfs, user_id, chat_id, pdf_id, safe_filename, file_bytes
+            )
+            embed_future = executor.submit(
+                create_embeddings, [record["text"] for record in chunk_records]
+            )
+            try:
+                embeddings = embed_future.result()
+            except Exception:
+                try:
+                    delete_gridfs_by_id(gridfs_future.result())
+                except Exception:
+                    pass
+                raise
+            gridfs_id = gridfs_future.result()
     except RuntimeError as exc:
         logger.error("Embedding config error: %s", exc)
         raise HTTPException(
@@ -137,15 +159,18 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             status_code=exc.status_code,
             detail=exc.detail,
         ) from exc
+    except PyMongoError as exc:
+        logger.error("GridFS upload error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database error while saving PDF file. Please try again.",
+        ) from exc
     except Exception as exc:
         logger.error("Embedding generation error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to process document embeddings. Please try again.",
         ) from exc
-
-    pdf_id = str(uuid.uuid4())
-    safe_filename = _sanitize_filename(file.filename)
 
     try:
         document = store_document_and_chunks(
@@ -158,9 +183,10 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             chunk_records=chunk_records,
             embeddings=embeddings,
             chat_id=chat_id,
-            file_bytes=file_bytes,
+            gridfs_id=gridfs_id,
         )
     except PyMongoError as exc:
+        delete_gridfs_by_id(gridfs_id)
         logger.error("Upload DB store error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

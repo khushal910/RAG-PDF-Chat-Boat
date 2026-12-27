@@ -151,7 +151,7 @@ def delete_chat_route(
 
 
 @router.post("/chats/{chat_id}/pdfs")
-@limiter.limit("15/hour")
+@limiter.limit("40/hour")
 def upload_pdfs_to_chat_route(
     request: Request,
     response: Response,
