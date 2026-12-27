@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import HistorySidebar from "../components/HistorySidebar.jsx";
+import MarkdownMessage from "../components/MarkdownMessage.jsx";
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
 import useDocuments from "../hooks/useDocuments.js";
 
@@ -46,7 +47,6 @@ const Chat = () => {
     fetchDocuments,
     renameDocument,
     deleteDocument,
-    clearDocumentPreview,
   } = useDocuments();
 
   const [input, setInput] = useState("");
@@ -54,8 +54,7 @@ const Chat = () => {
   const [currentDocument, setCurrentDocument] = useState(null);
   const [isLoadingChat, setIsLoadingChat] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
-  const [showClearModal, setShowClearModal] = useState(false);
-  const [isClearingChat, setIsClearingChat] = useState(false);
+  const [copiedKey, setCopiedKey] = useState("");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sendingPdfId, setSendingPdfId] = useState("");
@@ -93,13 +92,12 @@ const Chat = () => {
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
         if (deleteTarget && !deletingId) setDeleteTarget(null);
-        if (showClearModal && !isClearingChat) setShowClearModal(false);
         if (isMobileSidebarOpen) setIsMobileSidebarOpen(false);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [deleteTarget, deletingId, showClearModal, isClearingChat, isMobileSidebarOpen]);
+  }, [deleteTarget, deletingId, isMobileSidebarOpen]);
 
   useEffect(() => {
     if (!hasPdfId || !API_ENDPOINTS.pdfDetail(pdf_id)) {
@@ -190,31 +188,15 @@ const Chat = () => {
     }
   };
 
-  const confirmClearChat = async () => {
-    if (!hasPdfId || isClearingChat) return;
-
-    setIsClearingChat(true);
+  const handleCopyMessage = async (key, text) => {
     try {
-      const response = await apiFetch(API_ENDPOINTS.pdfMessages(pdf_id), {
-        method: "DELETE",
-      });
-
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        throw new Error(parseApiError(data, "Could not clear chat history."));
-      }
-
-      setMessages([WELCOME_MESSAGE]);
-      setError("");
-      setFailedState({ pdfId: "", prompt: "" });
-      setCurrentDocument((prev) => (prev ? { ...prev, message_count: 0 } : prev));
-      clearDocumentPreview(pdf_id);
-      setShowClearModal(false);
-    } catch (requestError) {
-      setError(requestError.message || "Could not clear chat history.");
-      setShowClearModal(false);
-    } finally {
-      setIsClearingChat(false);
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === key ? "" : current));
+      }, 1600);
+    } catch {
+      setCopiedKey("");
     }
   };
 
@@ -432,17 +414,6 @@ const Chat = () => {
           </div>
 
           <div className="chat-header-actions">
-            {hasPdfId && hasUserMessages && !documentMissing && (
-              <button
-                type="button"
-                className="button ghost-button small-button"
-                onClick={() => setShowClearModal(true)}
-                disabled={isSending || isClearingChat}
-                title="Clear messages while keeping this PDF indexed"
-              >
-                Clear chat
-              </button>
-            )}
             <span className={`status-pill ${statusVariant}`}>{statusText}</span>
           </div>
         </header>
@@ -503,16 +474,19 @@ const Chat = () => {
             <div className="messages" aria-label="Chat messages">
               {messages.map((chatMessage, index) => {
                 const timestamp = formatMessageTime(chatMessage.created_at);
+                const messageKey = `${chatMessage.role}-${chatMessage.created_at || index}-${index}`;
+                const isAssistant = chatMessage.role === "assistant";
                 return (
-                  <div
-                    className={`message-wrap ${chatMessage.role}`}
-                    key={`${chatMessage.role}-${chatMessage.created_at || index}-${index}`}
-                  >
+                  <div className={`message-wrap ${chatMessage.role}`} key={messageKey}>
                     <div className={`message ${chatMessage.role}`}>
-                      {chatMessage.content}
+                      {isAssistant ? (
+                        <MarkdownMessage content={chatMessage.content} />
+                      ) : (
+                        chatMessage.content
+                      )}
                     </div>
                     <div className="message-footer">
-                      {chatMessage.role === "assistant" &&
+                      {isAssistant &&
                         Array.isArray(chatMessage.sources) &&
                         chatMessage.sources.length > 0 && (
                           <div className="source-chips" aria-label="Cited pages">
@@ -523,6 +497,16 @@ const Chat = () => {
                             ))}
                           </div>
                         )}
+                      {isAssistant && index > 0 && (
+                        <button
+                          type="button"
+                          className="copy-answer-button"
+                          onClick={() => handleCopyMessage(messageKey, chatMessage.content)}
+                          title="Copy answer"
+                        >
+                          {copiedKey === messageKey ? "Copied" : "Copy"}
+                        </button>
+                      )}
                       {timestamp && <span className="message-time">{timestamp}</span>}
                     </div>
                   </div>
@@ -624,41 +608,6 @@ const Chat = () => {
                 disabled={Boolean(deletingId)}
               >
                 {deletingId ? "Deleting..." : "Delete"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showClearModal && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="clear-modal-title"
-          onClick={() => !isClearingChat && setShowClearModal(false)}
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 id="clear-modal-title">Clear chat history?</h3>
-            <p className="lead modal-copy">
-              This removes all saved messages for <strong>{displayedDocument?.filename || "this PDF"}</strong>. Your PDF stays uploaded and indexed so you can start a fresh conversation.
-            </p>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="button secondary small-button"
-                onClick={() => setShowClearModal(false)}
-                disabled={isClearingChat}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="button danger-button small-button"
-                onClick={confirmClearChat}
-                disabled={isClearingChat}
-              >
-                {isClearingChat ? "Clearing..." : "Clear chat"}
               </button>
             </div>
           </div>

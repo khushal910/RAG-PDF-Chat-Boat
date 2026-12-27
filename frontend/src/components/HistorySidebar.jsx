@@ -30,6 +30,20 @@ const formatRelativeDate = (isoString) => {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 
+const stripMarkdown = (text) => {
+  if (!text) return "";
+  return String(text)
+    .replace(/```[\s\S]*?```/g, " [code] ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/(\*\*|__|\*|_)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+};
+
 const getDateBucket = (isoString) => {
   if (!isoString) return "Older";
   const date = new Date(isoString);
@@ -396,9 +410,12 @@ const HistorySidebar = ({
                         <div className="history-item-copy">
                           <strong title={doc.filename}>{doc.filename}</strong>
                           {doc.last_message ? (
-                            <p className="history-item-preview" title={doc.last_message}>
+                            <p
+                              className="history-item-preview"
+                              title={stripMarkdown(doc.last_message)}
+                            >
                               {doc.last_message_role === "user" ? "You: " : ""}
-                              {doc.last_message}
+                              {stripMarkdown(doc.last_message)}
                             </p>
                           ) : (
                             <p className="history-item-preview muted">No messages yet</p>
