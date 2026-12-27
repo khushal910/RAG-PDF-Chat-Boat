@@ -30,6 +30,10 @@ export const API_ENDPOINTS = {
     apiBaseUrl
       ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/${encodeURIComponent(pdfId)}`
       : "",
+  chatPdfFile: (chatId, pdfId) =>
+    apiBaseUrl
+      ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/${encodeURIComponent(pdfId)}/file`
+      : "",
   auth: {
     register: apiBaseUrl ? `${apiBaseUrl}/api/auth/register` : "",
     login: apiBaseUrl ? `${apiBaseUrl}/api/auth/login` : "",

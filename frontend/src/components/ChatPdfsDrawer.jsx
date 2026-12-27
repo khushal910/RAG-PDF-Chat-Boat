@@ -19,6 +19,7 @@ const ChatPdfsDrawer = ({
   chatId,
   attachedDocuments = [],
   onUpdated,
+  onViewPdf,
   disabled = false,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -257,7 +258,26 @@ const ChatPdfsDrawer = ({
                   const isBusy = busyPdfId === doc.pdf_id;
 
                   return (
-                    <div className="pdf-row attached" key={doc.pdf_id}>
+                    <div
+                      className="pdf-row attached clickable"
+                      key={doc.pdf_id}
+                      role="button"
+                      tabIndex={0}
+                      title={`Click to view ${doc.filename}`}
+                      onClick={() => {
+                        if (onViewPdf) {
+                          setIsOpen(false);
+                          onViewPdf(doc);
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (onViewPdf && (event.key === "Enter" || event.key === " ")) {
+                          event.preventDefault();
+                          setIsOpen(false);
+                          onViewPdf(doc);
+                        }
+                      }}
+                    >
                       <span className="pdf-row-icon" aria-hidden="true">PDF</span>
                       <div className="pdf-row-copy">
                         <strong title={doc.filename}>{doc.filename}</strong>
@@ -265,9 +285,26 @@ const ChatPdfsDrawer = ({
                       </div>
                       <button
                         type="button"
+                        className="pdf-row-action view"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (onViewPdf) {
+                            setIsOpen(false);
+                            onViewPdf(doc);
+                          }
+                        }}
+                        title="View PDF"
+                      >
+                        View
+                      </button>
+                      <button
+                        type="button"
                         className="pdf-row-action remove"
                         disabled={Boolean(busyPdfId) || isUploading}
-                        onClick={() => handleDeletePdf(doc.pdf_id)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleDeletePdf(doc.pdf_id);
+                        }}
                         title="Permanently delete this PDF from this chat"
                       >
                         {isBusy ? "..." : "Delete"}

@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import ChatPdfsDrawer from "../components/ChatPdfsDrawer.jsx";
 import HistorySidebar from "../components/HistorySidebar.jsx";
 import MarkdownMessage from "../components/MarkdownMessage.jsx";
+import PdfViewerModal from "../components/PdfViewerModal.jsx";
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
 import useChats from "../hooks/useChats.js";
 import {
@@ -83,6 +84,7 @@ const Chat = () => {
   });
   const [loadingChatId, setLoadingChatId] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [viewerPdf, setViewerPdf] = useState(null);
   const [copiedKey, setCopiedKey] = useState("");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -543,6 +545,9 @@ const Chat = () => {
                 chatId={chatId}
                 attachedDocuments={attachedDocuments}
                 onUpdated={handlePdfsUpdated}
+                onViewPdf={(doc) =>
+                  setViewerPdf({ pdf_id: doc.pdf_id, filename: doc.filename, page: 1 })
+                }
                 disabled={isLoadingChat}
               />
             )}
@@ -623,19 +628,32 @@ const Chat = () => {
                         Array.isArray(chatMessage.sources) &&
                         chatMessage.sources.length > 0 && (
                           <div className="source-chips" aria-label="Cited sources">
-                            {chatMessage.sources.map((src, srcIdx) => (
-                              <span
-                                className="source-chip"
-                                key={`${src.pdf_id || "p"}-${src.page}-${srcIdx}`}
-                                title={
-                                  src.filename
-                                    ? `${src.filename} — Page ${src.page}`
-                                    : `Page ${src.page}`
-                                }
-                              >
-                                {formatSourceLabel(src, showFilenameInSources)}
-                              </span>
-                            ))}
+                            {chatMessage.sources.map((src, srcIdx) => {
+                              const targetPdfId = src.pdf_id || attachedDocuments[0]?.pdf_id || "";
+                              const targetFilename =
+                                src.filename ||
+                                attachedDocuments.find((d) => d.pdf_id === targetPdfId)?.filename ||
+                                "Document.pdf";
+                              return (
+                                <button
+                                  type="button"
+                                  className="source-chip clickable"
+                                  key={`${src.pdf_id || "p"}-${src.page}-${srcIdx}`}
+                                  title={`Open ${targetFilename} at page ${src.page}`}
+                                  onClick={() => {
+                                    if (targetPdfId) {
+                                      setViewerPdf({
+                                        pdf_id: targetPdfId,
+                                        filename: targetFilename,
+                                        page: src.page,
+                                      });
+                                    }
+                                  }}
+                                >
+                                  {formatSourceLabel(src, showFilenameInSources)}
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
                       {isAssistant && index > 0 && (
@@ -778,6 +796,14 @@ const Chat = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {viewerPdf && hasChatId && (
+        <PdfViewerModal
+          chatId={chatId}
+          pdf={viewerPdf}
+          onClose={() => setViewerPdf(null)}
+        />
       )}
     </main>
   );
