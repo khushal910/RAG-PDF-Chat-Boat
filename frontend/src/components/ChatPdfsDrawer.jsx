@@ -6,6 +6,7 @@ import {
   apiFetch,
   parseApiError,
 } from "../config/api.js";
+import { uploadFilesConcurrently } from "../utils/parallelUpload.js";
 
 const formatBytes = (bytes) => {
   if (!bytes || bytes <= 0) return "";
@@ -100,30 +101,24 @@ const ChatPdfsDrawer = ({
 
     setIsUploading(true);
     try {
-      const formData = new FormData();
-      for (const file of validFiles.slice(0, remainingSlots)) {
-        formData.append("files", file);
-      }
-
-      const response = await apiFetch(API_ENDPOINTS.chatPdfs(chatId), {
-        method: "POST",
-        body: formData,
+      const filesToUpload = validFiles.slice(0, remainingSlots);
+      const finalStatuses = await uploadFilesConcurrently({
+        chatId,
+        files: filesToUpload,
+        concurrency: 2,
+        onProgress: (statuses) => {
+          setUploadResults([...clientErrors, ...statuses]);
+        },
+        onFileComplete: (updatedChat, updatedDocs) => {
+          if (onUpdated) onUpdated(updatedChat, updatedDocs);
+        },
       });
-      const data = await response.json().catch(() => null);
-
-      if (!response.ok) {
-        setError(parseApiError(data, "Could not upload PDFs to this chat."));
-        if (clientErrors.length) setUploadResults(clientErrors);
-        return;
-      }
-
-      const combinedResults = [
-        ...clientErrors,
-        ...(Array.isArray(data?.results) ? data.results : []),
-      ];
-      setUploadResults(combinedResults);
-      if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
-        onUpdated(data.chat, data.documents);
+      setUploadResults([...clientErrors, ...finalStatuses]);
+      const anyOk = finalStatuses.some(
+        (item) => item.status === "uploaded" || item.status === "duplicate",
+      );
+      if (!anyOk && finalStatuses.length > 0) {
+        setError(finalStatuses[0].error || "No PDFs could be uploaded.");
       }
     } catch {
       setError("Could not reach the server. Please try again.");
@@ -224,7 +219,13 @@ const ChatPdfsDrawer = ({
               {uploadResults.map((item, idx) => (
                 <div
                   key={`${item.filename}-${idx}`}
-                  className={`upload-result-row ${item.status === "duplicate" ? "attached" : item.status}`}
+                  className={`upload-result-row ${
+                    item.status === "duplicate"
+                      ? "attached"
+                      : item.status === "uploading" || item.status === "queued"
+                        ? "pending"
+                        : item.status
+                  }`}
                 >
                   <strong title={item.filename}>{item.filename}</strong>
                   <span>
@@ -232,7 +233,11 @@ const ChatPdfsDrawer = ({
                       ? "Indexed"
                       : item.status === "duplicate"
                         ? "Already in chat"
-                        : item.error || "Failed"}
+                        : item.status === "uploading"
+                          ? "Indexing..."
+                          : item.status === "queued"
+                            ? "Queued"
+                            : item.error || "Failed"}
                   </span>
                 </div>
               ))}

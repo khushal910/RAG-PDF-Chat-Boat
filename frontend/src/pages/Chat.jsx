@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import ChatPdfsDrawer from "../components/ChatPdfsDrawer.jsx";
 import HistorySidebar from "../components/HistorySidebar.jsx";
 import MarkdownMessage from "../components/MarkdownMessage.jsx";
@@ -13,6 +13,7 @@ import {
   preloadConversation,
   setCachedConversation,
 } from "../utils/chatCache.js";
+import { uploadFilesConcurrently } from "../utils/parallelUpload.js";
 
 const WELCOME_MESSAGE = {
   role: "assistant",
@@ -54,6 +55,7 @@ const formatSourceLabel = (src, showFilename) => {
 const Chat = () => {
   const { pdf_id: routeChatId } = useParams();
   const chatId = routeChatId || "";
+  const location = useLocation();
   const navigate = useNavigate();
   const hasChatId = Boolean(chatId);
 
@@ -85,6 +87,7 @@ const Chat = () => {
   const [loadingChatId, setLoadingChatId] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [viewerPdf, setViewerPdf] = useState(null);
+  const [uploadQueue, setUploadQueue] = useState({ chatId: "", items: [], done: true });
   const [copiedKey, setCopiedKey] = useState("");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -110,7 +113,15 @@ const Chat = () => {
   );
   const isLoadingChat = hasChatId && loadingChatId === chatId && !isStateSynced && !cachedForRoute;
   const chatMissing = hasChatId && missingChatId === chatId;
-  const hasNoAttachedPdfs = hasChatId && !isLoadingChat && !chatMissing && attachedDocuments.length === 0 && (isStateSynced || Boolean(cachedForRoute));
+  const isUploadingPending = uploadQueue.chatId === chatId && !uploadQueue.done;
+  const activeUploadItems = uploadQueue.chatId === chatId ? uploadQueue.items : [];
+  const hasNoAttachedPdfs =
+    hasChatId &&
+    !isLoadingChat &&
+    !chatMissing &&
+    !isUploadingPending &&
+    attachedDocuments.length === 0 &&
+    (isStateSynced || Boolean(cachedForRoute));
   const error = hasChatId && errorState.chatId === chatId ? errorState.message : "";
   const isSending = hasChatId && sendingChatId === chatId;
   const failedPrompt = failedState.chatId === chatId ? failedState.prompt : "";
@@ -128,6 +139,47 @@ const Chat = () => {
   const messagesEndRef = useRef(null);
   const chatAbortRef = useRef(null);
   const activeChatIdRef = useRef(chatId);
+  const startedUploadChatIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    const pendingFiles = location.state?.pendingFiles;
+    if (!hasChatId || !Array.isArray(pendingFiles) || pendingFiles.length === 0) {
+      return;
+    }
+    if (startedUploadChatIdsRef.current.has(chatId)) {
+      return;
+    }
+    startedUploadChatIdsRef.current.add(chatId);
+    const targetChatId = chatId;
+
+    // Clear route state immediately so refreshing the page does not re-upload files
+    navigate(`/chat/${targetChatId}`, { replace: true, state: null });
+
+    uploadFilesConcurrently({
+      chatId: targetChatId,
+      files: pendingFiles,
+      concurrency: 2,
+      onProgress: (statuses) => {
+        setUploadQueue({ chatId: targetChatId, items: statuses, done: false });
+      },
+      onFileComplete: (updatedChat, updatedDocs) => {
+        const cached = getCachedConversation(targetChatId);
+        const existingMsgs = cached?.messages || [];
+        setCachedConversation(targetChatId, updatedChat, updatedDocs, existingMsgs);
+        upsertChatInList(updatedChat);
+        if (activeChatIdRef.current === targetChatId) {
+          setChatState((prev) => ({
+            chatId: targetChatId,
+            chat: updatedChat,
+            documents: updatedDocs,
+            messages: prev.chatId === targetChatId ? prev.messages : [WELCOME_MESSAGE],
+          }));
+        }
+      },
+    }).then((finalStatuses) => {
+      setUploadQueue({ chatId: targetChatId, items: finalStatuses, done: true });
+    });
+  }, [hasChatId, chatId, location.state, navigate, upsertChatInList]);
 
   useEffect(() => {
     activeChatIdRef.current = chatId;
@@ -437,17 +489,19 @@ const Chat = () => {
     ? "History"
     : isSending
       ? "Thinking"
-      : isLoadingChat
-        ? "Loading"
-        : chatMissing
-          ? "Missing"
-          : hasNoAttachedPdfs
-            ? "No PDFs"
-            : "Ready";
+      : isUploadingPending && attachedDocuments.length === 0
+        ? "Indexing"
+        : isLoadingChat
+          ? "Loading"
+          : chatMissing
+            ? "Missing"
+            : hasNoAttachedPdfs
+              ? "No PDFs"
+              : "Ready";
 
   const statusVariant = !hasChatId
     ? "neutral"
-    : isSending
+    : isSending || (isUploadingPending && attachedDocuments.length === 0)
       ? "thinking"
       : isLoadingChat
         ? "neutral"
@@ -610,6 +664,54 @@ const Chat = () => {
         ) : (
           <div className="chat-panel">
             <div className="messages" aria-label="Chat messages">
+              {activeUploadItems.length > 0 && (
+                <div className="inline-upload-banner" role="status" aria-live="polite">
+                  <div className="inline-upload-header">
+                    <strong>
+                      {isUploadingPending
+                        ? "Indexing uploaded PDFs in parallel..."
+                        : "Upload complete"}
+                    </strong>
+                    {!isUploadingPending && (
+                      <button
+                        type="button"
+                        className="account-link-button"
+                        onClick={() => setUploadQueue({ chatId: "", items: [], done: true })}
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+                  <div className="upload-results-list">
+                    {activeUploadItems.map((item, idx) => (
+                      <div
+                        key={`${item.filename}-${idx}`}
+                        className={`upload-result-row ${
+                          item.status === "duplicate"
+                            ? "attached"
+                            : item.status === "uploading" || item.status === "queued"
+                              ? "pending"
+                              : item.status
+                        }`}
+                      >
+                        <strong title={item.filename}>{item.filename}</strong>
+                        <span>
+                          {item.status === "uploaded"
+                            ? "Ready"
+                            : item.status === "duplicate"
+                              ? "Already in chat"
+                              : item.status === "uploading"
+                                ? "Indexing..."
+                                : item.status === "queued"
+                                  ? "Queued"
+                                  : item.error || "Failed"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {messages.map((chatMessage, index) => {
                 const timestamp = formatMessageTime(chatMessage.created_at);
                 const messageKey = `${chatMessage.role}-${chatMessage.created_at || index}-${index}`;

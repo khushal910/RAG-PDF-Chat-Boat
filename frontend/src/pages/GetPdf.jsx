@@ -135,7 +135,7 @@ const GetPdf = () => {
       return;
     }
 
-    if (!API_ENDPOINTS.chatsUpload) {
+    if (!API_ENDPOINTS.chats) {
       setError("API URL is not configured. Set VITE_API_BASE_URL in your environment.");
       return;
     }
@@ -144,17 +144,17 @@ const GetPdf = () => {
       setError("");
       setIsUploading(true);
 
-      const formData = new FormData();
-      for (const file of pdfFiles) {
-        formData.append("files", file);
-      }
-      if (chatTitle.trim()) {
-        formData.append("title", chatTitle.trim());
-      }
+      const defaultTitle =
+        chatTitle.trim() ||
+        (pdfFiles.length === 1
+          ? pdfFiles[0].name
+          : `${pdfFiles[0].name} + ${pdfFiles.length - 1} more`);
 
-      const response = await apiFetch(API_ENDPOINTS.chatsUpload, {
+      // Create the empty isolated chat immediately (~0.3s) and upload files concurrently inside it
+      const response = await apiFetch(API_ENDPOINTS.chats, {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: defaultTitle.slice(0, 160) }),
       });
 
       const data = await response.json().catch(() => null);
@@ -164,21 +164,17 @@ const GetPdf = () => {
         return;
       }
 
-      if (!response.ok || !data?.chat_id) {
-        setError(parseApiError(data, "Upload failed. Please try again."));
+      if (!response.ok || !data?.chat?.chat_id) {
+        setError(parseApiError(data, "Could not start chat. Please try again."));
         return;
       }
 
-      if (data.chat && Array.isArray(data.documents)) {
-        // Seed conversation cache when newly created multi-PDF chat has 0 messages
-        const isReusedSingle = pdfFiles.length === 1 && data.results?.[0]?.deduplicated;
-        if (!isReusedSingle) {
-          setCachedConversation(data.chat_id, data.chat, data.documents, []);
-        }
-        upsertChatInList(data.chat);
-      }
-
-      navigate(`/chat/${data.chat_id}`);
+      const newChat = data.chat;
+      setCachedConversation(newChat.chat_id, newChat, [], []);
+      upsertChatInList(newChat);
+      navigate(`/chat/${newChat.chat_id}`, {
+        state: { pendingFiles: pdfFiles },
+      });
     } catch (requestError) {
       console.error(requestError);
       setError("Could not reach the backend server. Please try again.");
