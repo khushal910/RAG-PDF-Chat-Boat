@@ -1848,6 +1848,18 @@ h3 {
   border-color: #99d5cb;
 }
 
+.pdf-row.pending-attach {
+  background: #f0fdfa;
+  border-style: dashed;
+  border-color: #5eead4;
+  opacity: 0.9;
+}
+
+.pdf-shared-pill.linking {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .pdf-row.clickable {
   cursor: pointer;
   transition: border-color 150ms ease, background 150ms ease;

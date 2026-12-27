@@ -16,6 +16,18 @@ const formatBytes = (bytes) => {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 };
 
+const buildMergedChat = (baseChat, docs) => {
+  if (!baseChat) return null;
+  return {
+    ...baseChat,
+    pdf_ids: docs.map((d) => d.pdf_id),
+    pdf_count: docs.length,
+    pdf_names: docs.map((d) => d.filename || "Untitled.pdf"),
+    page_count: docs.reduce((sum, d) => sum + Number(d.page_count || 0), 0),
+    size_bytes: docs.reduce((sum, d) => sum + Number(d.size_bytes || 0), 0),
+  };
+};
+
 const ChatPdfsDrawer = ({
   chatId,
   attachedDocuments = [],
@@ -25,7 +37,8 @@ const ChatPdfsDrawer = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [busyPdfId, setBusyPdfId] = useState("");
+  const [pendingAttachDocs, setPendingAttachDocs] = useState([]);
+  const [deletingPdfIds, setDeletingPdfIds] = useState([]);
   const [uploadResults, setUploadResults] = useState([]);
   const [error, setError] = useState("");
 
@@ -37,11 +50,29 @@ const ChatPdfsDrawer = ({
 
   const containerRef = useRef(null);
   const fileInputRef = useRef(null);
+  const latestDocsRef = useRef(attachedDocuments);
+  const pendingAttachIdsRef = useRef(new Set());
+  const deletingIdsRef = useRef(new Set());
 
-  const remainingSlots = Math.max(0, MAX_PDFS_PER_CHAT - attachedDocuments.length);
+  useEffect(() => {
+    latestDocsRef.current = attachedDocuments;
+  }, [attachedDocuments]);
+
+  const displayedAttachedDocs = useMemo(() => {
+    const existingIds = new Set(attachedDocuments.map((doc) => doc.pdf_id));
+    const extras = pendingAttachDocs.filter((doc) => !existingIds.has(doc.pdf_id));
+    return [...attachedDocuments, ...extras];
+  }, [attachedDocuments, pendingAttachDocs]);
+
+  const pendingAttachIdSet = useMemo(
+    () => new Set(pendingAttachDocs.map((doc) => doc.pdf_id)),
+    [pendingAttachDocs],
+  );
+  const deletingIdSet = useMemo(() => new Set(deletingPdfIds), [deletingPdfIds]);
+  const remainingSlots = Math.max(0, MAX_PDFS_PER_CHAT - displayedAttachedDocs.length);
   const attachedIdSet = useMemo(
-    () => new Set(attachedDocuments.map((doc) => doc.pdf_id)),
-    [attachedDocuments],
+    () => new Set(displayedAttachedDocs.map((doc) => doc.pdf_id)),
+    [displayedAttachedDocs],
   );
 
   const filteredAvailableDocs = useMemo(() => {
@@ -166,7 +197,17 @@ const ChatPdfsDrawer = ({
           setUploadResults([...clientErrors, ...statuses]);
         },
         onFileComplete: (updatedChat, updatedDocs) => {
-          if (onUpdated) onUpdated(updatedChat, updatedDocs);
+          if (onUpdated) {
+            const mergedMap = new Map(latestDocsRef.current.map((d) => [d.pdf_id, d]));
+            for (const srvDoc of updatedDocs || []) {
+              if (!deletingIdsRef.current.has(srvDoc.pdf_id)) {
+                mergedMap.set(srvDoc.pdf_id, srvDoc);
+              }
+            }
+            const nextDocs = Array.from(mergedMap.values());
+            latestDocsRef.current = nextDocs;
+            onUpdated(buildMergedChat(updatedChat, nextDocs), nextDocs);
+          }
         },
       });
       setUploadResults([...clientErrors, ...finalStatuses]);
@@ -186,14 +227,18 @@ const ChatPdfsDrawer = ({
   };
 
   const handleAttachExistingPdf = async (doc) => {
-    if (!chatId || busyPdfId || isUploading) return;
-    if (remainingSlots <= 0) {
+    if (!chatId || pendingAttachIdsRef.current.has(doc.pdf_id)) return;
+    if (latestDocsRef.current.length + pendingAttachIdsRef.current.size >= MAX_PDFS_PER_CHAT) {
       setError(`This chat already has the maximum of ${MAX_PDFS_PER_CHAT} PDFs.`);
       return;
     }
 
     setError("");
-    setBusyPdfId(doc.pdf_id);
+    pendingAttachIdsRef.current.add(doc.pdf_id);
+    setPendingAttachDocs((prev) =>
+      prev.some((item) => item.pdf_id === doc.pdf_id) ? prev : [...prev, doc],
+    );
+
     try {
       const response = await apiFetch(API_ENDPOINTS.chatPdfsAttach(chatId), {
         method: "POST",
@@ -202,24 +247,37 @@ const ChatPdfsDrawer = ({
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
-        setError(parseApiError(data, "Could not add PDF to this chat."));
+        setError(parseApiError(data, `Could not add ${doc.filename} to this chat.`));
         return;
       }
       setAvailableDocs((prev) => prev.filter((item) => item.pdf_id !== doc.pdf_id));
       if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
-        onUpdated(data.chat, data.documents);
+        // Merge safely so parallel out-of-order responses never drop concurrently added PDFs
+        const mergedMap = new Map(latestDocsRef.current.map((d) => [d.pdf_id, d]));
+        for (const srvDoc of data.documents) {
+          if (!deletingIdsRef.current.has(srvDoc.pdf_id)) {
+            mergedMap.set(srvDoc.pdf_id, srvDoc);
+          }
+        }
+        const nextDocs = Array.from(mergedMap.values());
+        latestDocsRef.current = nextDocs;
+        onUpdated(buildMergedChat(data.chat, nextDocs), nextDocs);
       }
     } catch {
-      setError("Could not reach the server.");
+      setError(`Could not reach the server while adding ${doc.filename}.`);
     } finally {
-      setBusyPdfId("");
+      pendingAttachIdsRef.current.delete(doc.pdf_id);
+      setPendingAttachDocs((prev) => prev.filter((item) => item.pdf_id !== doc.pdf_id));
     }
   };
 
   const handleDeletePdf = async (pdfId) => {
-    if (!chatId || busyPdfId) return;
+    if (!chatId || deletingIdsRef.current.has(pdfId) || pendingAttachIdsRef.current.has(pdfId)) {
+      return;
+    }
     setError("");
-    setBusyPdfId(pdfId);
+    deletingIdsRef.current.add(pdfId);
+    setDeletingPdfIds((prev) => (prev.includes(pdfId) ? prev : [...prev, pdfId]));
     try {
       const response = await apiFetch(API_ENDPOINTS.chatPdfItem(chatId, pdfId), {
         method: "DELETE",
@@ -230,13 +288,28 @@ const ChatPdfsDrawer = ({
         return;
       }
       if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
-        onUpdated(data.chat, data.documents);
+        const serverMap = new Map(data.documents.map((d) => [d.pdf_id, d]));
+        const nextDocs = latestDocsRef.current
+          .filter((d) => d.pdf_id !== pdfId && !deletingIdsRef.current.has(d.pdf_id))
+          .map((d) => serverMap.get(d.pdf_id) || d);
+        for (const srvDoc of data.documents) {
+          if (
+            srvDoc.pdf_id !== pdfId &&
+            !deletingIdsRef.current.has(srvDoc.pdf_id) &&
+            !nextDocs.some((d) => d.pdf_id === srvDoc.pdf_id)
+          ) {
+            nextDocs.push(srvDoc);
+          }
+        }
+        latestDocsRef.current = nextDocs;
+        onUpdated(buildMergedChat(data.chat, nextDocs), nextDocs);
       }
       setRefreshTick((tick) => tick + 1);
     } catch {
       setError("Could not reach the server.");
     } finally {
-      setBusyPdfId("");
+      deletingIdsRef.current.delete(pdfId);
+      setDeletingPdfIds((prev) => prev.filter((id) => id !== pdfId));
     }
   };
 
@@ -254,7 +327,7 @@ const ChatPdfsDrawer = ({
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
           <polyline points="14 2 14 8 20 8" />
         </svg>
-        <span>PDFs ({attachedDocuments.length})</span>
+        <span>PDFs ({displayedAttachedDocs.length})</span>
         <svg
           className="pdfs-trigger-chevron"
           viewBox="0 0 24 24"
@@ -275,7 +348,7 @@ const ChatPdfsDrawer = ({
         <div className="pdfs-drawer-panel" role="dialog" aria-label="PDFs in this chat">
           <div className="pdfs-drawer-header">
             <div>
-              <strong>Chat PDFs ({attachedDocuments.length}/{MAX_PDFS_PER_CHAT})</strong>
+              <strong>Chat PDFs ({displayedAttachedDocs.length}/{MAX_PDFS_PER_CHAT})</strong>
               <span>Private to your account · linked per chat</span>
             </div>
             <input
@@ -336,14 +409,14 @@ const ChatPdfsDrawer = ({
 
           <div className="pdfs-drawer-section">
             <h4 className="pdfs-section-label">In this chat</h4>
-            {attachedDocuments.length === 0 ? (
+            {displayedAttachedDocs.length === 0 ? (
               <p className="pdfs-empty-note">
                 No PDFs in this chat yet. Click <strong>+ Upload PDFs</strong> or add one from your
                 other chats below.
               </p>
             ) : (
               <div className="pdfs-list">
-                {attachedDocuments.map((doc) => {
+                {displayedAttachedDocs.map((doc) => {
                   const meta = [];
                   if (doc.page_count) {
                     meta.push(`${doc.page_count} ${doc.page_count === 1 ? "page" : "pages"}`);
@@ -352,23 +425,24 @@ const ChatPdfsDrawer = ({
                   if (size) meta.push(size);
                   const sharedCount = Number(doc.shared_chat_count || 1);
                   const isShared = sharedCount > 1;
-                  const isBusy = busyPdfId === doc.pdf_id;
+                  const isLinking = pendingAttachIdSet.has(doc.pdf_id);
+                  const isDeleting = deletingIdSet.has(doc.pdf_id);
 
                   return (
                     <div
-                      className="pdf-row attached clickable"
+                      className={`pdf-row ${isLinking ? "pending-attach" : "attached clickable"}`}
                       key={doc.pdf_id}
-                      role="button"
-                      tabIndex={0}
-                      title={`Click to view ${doc.filename}`}
+                      role={isLinking ? undefined : "button"}
+                      tabIndex={isLinking ? undefined : 0}
+                      title={isLinking ? `Linking ${doc.filename}...` : `Click to view ${doc.filename}`}
                       onClick={() => {
-                        if (onViewPdf) {
+                        if (!isLinking && onViewPdf) {
                           setIsOpen(false);
                           onViewPdf(doc);
                         }
                       }}
                       onKeyDown={(event) => {
-                        if (onViewPdf && (event.key === "Enter" || event.key === " ")) {
+                        if (!isLinking && onViewPdf && (event.key === "Enter" || event.key === " ")) {
                           event.preventDefault();
                           setIsOpen(false);
                           onViewPdf(doc);
@@ -380,41 +454,49 @@ const ChatPdfsDrawer = ({
                         <strong title={doc.filename}>{doc.filename}</strong>
                         <span>
                           {meta.join(" · ")}
-                          {isShared && (
-                            <em className="pdf-shared-pill">{sharedCount} chats</em>
+                          {isLinking ? (
+                            <em className="pdf-shared-pill linking">Linking...</em>
+                          ) : (
+                            isShared && (
+                              <em className="pdf-shared-pill">{sharedCount} chats</em>
+                            )
                           )}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="pdf-row-action view"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          if (onViewPdf) {
-                            setIsOpen(false);
-                            onViewPdf(doc);
-                          }
-                        }}
-                        title="View PDF"
-                      >
-                        View
-                      </button>
-                      <button
-                        type="button"
-                        className="pdf-row-action remove"
-                        disabled={Boolean(busyPdfId) || isUploading}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          handleDeletePdf(doc.pdf_id);
-                        }}
-                        title={
-                          isShared
-                            ? "Remove from this chat (kept in other chats using it)"
-                            : "Permanently delete this PDF"
-                        }
-                      >
-                        {isBusy ? "..." : isShared ? "Remove" : "Delete"}
-                      </button>
+                      {!isLinking && (
+                        <>
+                          <button
+                            type="button"
+                            className="pdf-row-action view"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (onViewPdf) {
+                                setIsOpen(false);
+                                onViewPdf(doc);
+                              }
+                            }}
+                            title="View PDF"
+                          >
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            className="pdf-row-action remove"
+                            disabled={isDeleting}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              handleDeletePdf(doc.pdf_id);
+                            }}
+                            title={
+                              isShared
+                                ? "Remove from this chat (kept in other chats using it)"
+                                : "Permanently delete this PDF"
+                            }
+                          >
+                            {isDeleting ? "..." : isShared ? "Remove" : "Delete"}
+                          </button>
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -482,7 +564,7 @@ const ChatPdfsDrawer = ({
                   const size = formatBytes(doc.size_bytes);
                   if (size) meta.push(size);
                   const sharedCount = Number(doc.shared_chat_count || 1);
-                  const isBusy = busyPdfId === doc.pdf_id;
+                  const isLinking = pendingAttachIdSet.has(doc.pdf_id);
 
                   return (
                     <div className="pdf-row" key={doc.pdf_id}>
@@ -499,11 +581,11 @@ const ChatPdfsDrawer = ({
                       <button
                         type="button"
                         className="pdf-row-action add"
-                        disabled={Boolean(busyPdfId) || isUploading || remainingSlots <= 0}
+                        disabled={isLinking || remainingSlots <= 0}
                         onClick={() => handleAttachExistingPdf(doc)}
                         title="Add to this chat instantly without re-embedding"
                       >
-                        {isBusy ? "..." : "+ Add"}
+                        {isLinking ? "..." : "+ Add"}
                       </button>
                     </div>
                   );
