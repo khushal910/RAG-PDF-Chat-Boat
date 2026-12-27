@@ -324,9 +324,12 @@ h3 {
 
 .history-sidebar {
   min-width: 0;
-  padding: 20px;
+  padding: 20px 16px;
   border-right: 1px solid var(--line);
   background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   overflow-y: auto;
 }
 
@@ -334,8 +337,115 @@ h3 {
   min-height: 42px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   color: var(--ink);
   font-size: 0.98rem;
+}
+
+.new-pdf-button {
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: #e6f4f1;
+  color: var(--brand-strong);
+  font-size: 0.8rem;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.new-pdf-button:hover {
+  background: #ccebe5;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.history-empty {
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.history-item {
+  width: 100%;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease;
+}
+
+.history-item:hover {
+  background: #eef3f8;
+}
+
+.history-item.active {
+  background: #e6f4f1;
+  border-color: #99d5cb;
+}
+
+.history-item-copy {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 2px;
+}
+
+.history-item-copy strong {
+  display: block;
+  overflow: hidden;
+  font-size: 0.88rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-item-copy span {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.history-delete-button {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.1rem;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.history-delete-button:hover {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.chat-title-block {
+  min-width: 0;
+}
+
+.chat-title-block h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-workspace {
@@ -648,7 +758,6 @@ h3 {
   }
 
   .intro-panel,
-  .upload-panel,
   .upload-panel {
     padding: 24px;
   }
@@ -660,7 +769,7 @@ h3 {
   }
 
   .history-sidebar {
-    max-height: 76px;
+    max-height: 180px;
     padding: 12px 16px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
