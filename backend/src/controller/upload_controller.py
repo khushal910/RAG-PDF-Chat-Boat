@@ -158,6 +158,7 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             chunk_records=chunk_records,
             embeddings=embeddings,
             chat_id=chat_id,
+            file_bytes=file_bytes,
         )
     except PyMongoError as exc:
         logger.error("Upload DB store error: %s", exc)

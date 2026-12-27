@@ -1,8 +1,10 @@
 import logging
 import re
 import uuid
+from urllib.parse import quote
 
 from fastapi import HTTPException, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pymongo.errors import PyMongoError
 
 from src.config import MAX_PDFS_PER_CHAT
@@ -14,6 +16,7 @@ from src.utils.mongo_db import (
     delete_pdf_from_chat,
     get_chat,
     get_chat_messages,
+    get_pdf_file_grid_out,
     list_chats,
     rename_chat,
 )
@@ -312,3 +315,43 @@ def delete_pdf_from_chat_controller(chat_id: str, pdf_id: str, current_user: dic
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found in this chat.")
 
     return {"chat": updated_chat, "documents": attached_docs}
+
+
+def get_pdf_file_controller(chat_id: str, pdf_id: str, current_user: dict) -> StreamingResponse:
+    user_id = current_user["user_id"]
+    try:
+        grid_file, filename = get_pdf_file_grid_out(user_id, chat_id, pdf_id)
+    except PyMongoError as exc:
+        logger.error("Read PDF file DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from exc
+
+    if filename is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found in this chat.")
+    if grid_file is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Original PDF file is not stored for this document. Re-upload it to preview.",
+        )
+
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "document.pdf"
+    encoded_name = quote(filename)
+
+    def _iter_chunks():
+        try:
+            while True:
+                chunk = grid_file.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            grid_file.close()
+
+    headers = {
+        "Content-Disposition": f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=300",
+    }
+    return StreamingResponse(_iter_chunks(), media_type="application/pdf", headers=headers)

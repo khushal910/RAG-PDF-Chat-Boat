@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import certifi
+import gridfs
 from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
@@ -80,6 +81,13 @@ def _ensure_indexes(db: Database) -> None:
     db["chunks"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING), ("pdf_id", ASCENDING)])
     db["messages"].create_index([("pdf_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
     db["messages"].create_index([("chat_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
+    db["pdf_files.files"].create_index(
+        [("metadata.user_id", ASCENDING), ("metadata.chat_id", ASCENDING), ("metadata.pdf_id", ASCENDING)]
+    )
+
+
+def _get_gridfs(db: Database) -> gridfs.GridFS:
+    return gridfs.GridFS(db, collection="pdf_files")
 
 
 def ping_db() -> bool:
@@ -129,6 +137,7 @@ def _serialize_document(
         "size_bytes": doc.get("size_bytes", 0),
         "page_count": doc.get("page_count", 0),
         "chunk_count": doc.get("chunk_count", 0),
+        "has_file": bool(doc.get("has_file", False)),
         "status": doc.get("status", "ready"),
         "message_count": int(stats.get("message_count", 0)) if stats else 0,
         "last_message": last_message,
@@ -411,10 +420,12 @@ def store_document_and_chunks(
     chunk_records: list[dict[str, Any]],
     embeddings: list[list[float]],
     chat_id: str | None = None,
+    file_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     db = get_db()
     now = _utc_now()
     scoped_chat_id = (chat_id or pdf_id).strip()
+    stored_gridfs_id = None
 
     document = {
         "user_id": user_id,
@@ -425,6 +436,7 @@ def store_document_and_chunks(
         "page_count": page_count,
         "chunk_count": len(chunk_records),
         "content_hash": content_hash,
+        "has_file": False,
         "status": "processing",
         "legacy_chat_migrated": True,
         "created_at": now,
@@ -433,6 +445,21 @@ def store_document_and_chunks(
     db["documents"].insert_one(document)
 
     try:
+        if file_bytes:
+            fs = _get_gridfs(db)
+            stored_gridfs_id = fs.put(
+                file_bytes,
+                filename=filename,
+                content_type="application/pdf",
+                metadata={
+                    "user_id": user_id,
+                    "chat_id": scoped_chat_id,
+                    "pdf_id": pdf_id,
+                    "filename": filename,
+                },
+            )
+            document["has_file"] = True
+
         chunk_docs = [
             {
                 "user_id": user_id,
@@ -450,16 +477,70 @@ def store_document_and_chunks(
 
         db["documents"].update_one(
             {"pdf_id": pdf_id, "user_id": user_id},
-            {"$set": {"status": "ready", "updated_at": _utc_now()}},
+            {"$set": {"status": "ready", "has_file": document["has_file"], "updated_at": _utc_now()}},
         )
         document["status"] = "ready"
     except Exception:
-        # Roll back partial document/chunks so no broken 0-chunk record remains in History
+        # Roll back partial document/chunks/GridFS file so no broken record remains
+        if stored_gridfs_id is not None:
+            try:
+                _get_gridfs(db).delete(stored_gridfs_id)
+            except Exception:
+                pass
         db["chunks"].delete_many({"pdf_id": pdf_id, "user_id": user_id})
         db["documents"].delete_one({"pdf_id": pdf_id, "user_id": user_id})
         raise
 
     return _serialize_document(document)
+
+
+def get_pdf_file_grid_out(user_id: str, chat_id: str, pdf_id: str):
+    """Returns a GridOut stream strictly owned by (user_id, chat_id, pdf_id), or None."""
+    db = get_db()
+    # Verify document record belongs to this exact user & chat first
+    doc = db["documents"].find_one(
+        {"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id, "status": "ready"},
+        {"_id": 0, "filename": 1, "has_file": 1},
+    )
+    if not doc:
+        return None, None
+    fs = _get_gridfs(db)
+    grid_file = fs.find_one(
+        {
+            "metadata.user_id": user_id,
+            "metadata.chat_id": chat_id,
+            "metadata.pdf_id": pdf_id,
+        }
+    )
+    if grid_file is None:
+        return None, doc.get("filename", "document.pdf")
+    return grid_file, doc.get("filename", "document.pdf")
+
+
+def _delete_gridfs_matching(db: Database, query: dict[str, Any]) -> None:
+    fs = _get_gridfs(db)
+    for grid_file in fs.find(query):
+        fs.delete(grid_file._id)
+
+
+def delete_pdf_file(user_id: str, chat_id: str, pdf_id: str) -> None:
+    db = get_db()
+    _delete_gridfs_matching(
+        db,
+        {
+            "metadata.user_id": user_id,
+            "metadata.chat_id": chat_id,
+            "metadata.pdf_id": pdf_id,
+        },
+    )
+
+
+def delete_chat_pdf_files(user_id: str, chat_id: str) -> None:
+    db = get_db()
+    _delete_gridfs_matching(
+        db,
+        {"metadata.user_id": user_id, "metadata.chat_id": chat_id},
+    )
 
 
 def list_documents(
@@ -548,6 +629,10 @@ def delete_document(pdf_id: str, user_id: str) -> bool:
         return False
 
     # Delete child records first so a crash mid-delete cannot leave orphan chunks eating storage
+    _delete_gridfs_matching(
+        db,
+        {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
+    )
     db["chunks"].delete_many({"pdf_id": pdf_id, "user_id": user_id})
     db["messages"].delete_many({"pdf_id": pdf_id, "user_id": user_id, "chat_id": {"$exists": False}})
     db["chats"].update_many(
@@ -767,7 +852,8 @@ def delete_chat(chat_id: str, user_id: str) -> bool:
     existing = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1, "pdf_ids": 1})
     if not existing:
         return False
-    # Delete all chunks, documents, and messages strictly belonging to this chat (no orphaned PDFs)
+    # Delete all GridFS files, chunks, documents, and messages strictly belonging to this chat
+    delete_chat_pdf_files(user_id, chat_id)
     db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id})
     db["documents"].delete_many({"user_id": user_id, "chat_id": chat_id})
     db["messages"].delete_many({"user_id": user_id, "chat_id": chat_id})
@@ -826,6 +912,7 @@ def delete_pdf_from_chat(
         chat, attached = get_chat(chat_id, user_id)
         return chat, attached, False
 
+    delete_pdf_file(user_id, chat_id, pdf_id)
     db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
     db["documents"].delete_one({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
     updated = db["chats"].find_one_and_update(

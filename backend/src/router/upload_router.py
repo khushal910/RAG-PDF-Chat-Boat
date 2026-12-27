@@ -8,6 +8,7 @@ from src.controller.chats_controller import (
     delete_chat_controller,
     delete_pdf_from_chat_controller,
     get_chat_detail_controller,
+    get_pdf_file_controller,
     list_chats_controller,
     rename_chat_controller,
     upload_multiple_pdfs_new_chat_controller,
@@ -160,6 +161,18 @@ def upload_pdfs_to_chat_route(
     _: None = Depends(require_csrf_header),
 ):
     return upload_pdfs_to_chat_controller(chat_id, files, current_user)
+
+
+@router.get("/chats/{chat_id}/pdfs/{pdf_id}/file")
+@limiter.limit("60/minute")
+def get_pdf_file_route(
+    request: Request,
+    response: Response,
+    chat_id: str = Path(..., pattern=UUID_PATTERN),
+    pdf_id: str = Path(..., pattern=UUID_PATTERN),
+    current_user: dict = Depends(get_current_user),
+):
+    return get_pdf_file_controller(chat_id, pdf_id, current_user)
 
 
 @router.delete("/chats/{chat_id}/pdfs/{pdf_id}")
