@@ -5,59 +5,74 @@ from pymongo.errors import PyMongoError
 
 from src.config import CHAT_HISTORY_LIMIT
 from src.service.ai_service import AIServiceError, generate_ai_response
-from src.service.vector_service import search_similar_chunks
+from src.service.vector_service import search_similar_chunks_across_pdfs
 from src.utils.embedding import EmbeddingServiceError, create_query_embedding
-from src.utils.mongo_db import get_document, get_messages, save_message_pair
+from src.utils.mongo_db import get_chat, get_chat_messages, save_chat_message_pair
 
 logger = logging.getLogger(__name__)
 _NOT_FOUND_ANSWER = "I could not find this in the PDF."
 
 
-def _build_sources(chunks: list[dict]) -> list[dict]:
-    seen_pages: set[int] = set()
+def _build_sources(chunks: list[dict], filename_map: dict[str, str]) -> list[dict]:
+    seen: set[tuple[str, int]] = set()
     sources: list[dict] = []
     for chunk in chunks:
+        pid = str(chunk.get("pdf_id") or "")
         page = chunk.get("page_number")
-        if page is None or page in seen_pages:
+        if page is None:
             continue
-        seen_pages.add(page)
+        key = (pid, int(page))
+        if key in seen:
+            continue
+        seen.add(key)
         sources.append(
             {
+                "pdf_id": pid,
+                "filename": filename_map.get(pid, "Document.pdf"),
                 "page": int(page),
                 "score": round(float(chunk.get("score", 0.0)), 3),
             }
         )
-    sources.sort(key=lambda item: item["page"])
+    sources.sort(key=lambda item: (item["filename"].lower(), item["page"]))
     return sources
 
 
-def chat_controller(pdf_id: str, message: str, current_user: dict) -> dict:
+def chat_controller(chat_id: str, message: str, current_user: dict) -> dict:
     user_id = current_user["user_id"]
     clean_message = (message or "").strip()
-    clean_pdf_id = (pdf_id or "").strip()
+    clean_chat_id = (chat_id or "").strip()
 
     if not clean_message:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message cannot be empty.")
 
     try:
-        document = get_document(clean_pdf_id, user_id)
+        chat, attached_docs = get_chat(clean_chat_id, user_id)
     except PyMongoError as exc:
-        logger.error("Chat document lookup error: %s", exc)
+        logger.error("Chat lookup error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database is temporarily unavailable.",
         ) from exc
 
-    if not document:
+    if not chat:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="PDF not found. Please upload it again.",
+            detail="Chat not found. Please upload a PDF to start a new chat.",
         )
 
+    if not attached_docs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attach or upload at least one PDF in this chat before asking a question.",
+        )
+
+    pdf_ids = [doc["pdf_id"] for doc in attached_docs]
+    filename_map = {doc["pdf_id"]: doc.get("filename", "Document.pdf") for doc in attached_docs}
+
     try:
-        history = get_messages(clean_pdf_id, user_id, limit=CHAT_HISTORY_LIMIT)
+        history = get_chat_messages(clean_chat_id, user_id, limit=CHAT_HISTORY_LIMIT)
         query_embedding = create_query_embedding(clean_message)
-        similar_chunks = search_similar_chunks(query_embedding, clean_pdf_id, user_id)
+        similar_chunks = search_similar_chunks_across_pdfs(query_embedding, pdf_ids, user_id)
     except RuntimeError as exc:
         logger.error("Chat search config error: %s", exc)
         raise HTTPException(
@@ -76,13 +91,22 @@ def chat_controller(pdf_id: str, message: str, current_user: dict) -> dict:
             detail="Failed to search document context. Please try again.",
         ) from exc
 
+    # Enrich each chunk with its document filename so the prompt and citations stay unambiguous
+    for chunk in similar_chunks:
+        chunk["filename"] = filename_map.get(str(chunk.get("pdf_id") or ""), "Document.pdf")
+
     if not similar_chunks:
         ai_answer = _NOT_FOUND_ANSWER
         sources: list[dict] = []
     else:
-        sources = _build_sources(similar_chunks)
+        sources = _build_sources(similar_chunks, filename_map)
         try:
-            ai_answer = generate_ai_response(similar_chunks, clean_message, history=history)
+            ai_answer = generate_ai_response(
+                similar_chunks,
+                clean_message,
+                history=history,
+                pdf_count=len(attached_docs),
+            )
         except RuntimeError as exc:
             logger.error("Chat LLM config error: %s", exc)
             raise HTTPException(
@@ -105,7 +129,7 @@ def chat_controller(pdf_id: str, message: str, current_user: dict) -> dict:
             sources = []
 
     try:
-        save_message_pair(user_id, clean_pdf_id, clean_message, ai_answer, sources=sources)
+        save_chat_message_pair(user_id, clean_chat_id, clean_message, ai_answer, sources=sources)
     except PyMongoError as exc:
         logger.error("Chat save error: %s", exc)
         raise HTTPException(
@@ -115,6 +139,7 @@ def chat_controller(pdf_id: str, message: str, current_user: dict) -> dict:
 
     return {
         "message": ai_answer,
-        "pdf_id": clean_pdf_id,
+        "chat_id": clean_chat_id,
+        "pdf_id": clean_chat_id,
         "sources": sources,
     }

@@ -10,7 +10,9 @@ from pymongo.errors import PyMongoError
 from src.config import MAX_PDFS_PER_USER, MAX_UPLOAD_SIZE_MB, MAX_USER_STORAGE_MB
 from src.utils.embedding import EmbeddingServiceError, create_embeddings
 from src.utils.mongo_db import (
+    create_chat,
     find_document_by_hash,
+    get_chat,
     get_user_storage_usage,
     store_document_and_chunks,
 )
@@ -63,19 +65,18 @@ def _read_upload_streaming(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
-    user_id = current_user["user_id"]
+def process_single_pdf_upload(file: UploadFile, user_id: str) -> dict:
+    """Validates, deduplicates, parses, embeds, and stores a single PDF for a user."""
     max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
-
     file_bytes = _read_upload_streaming(file, max_bytes)
     content_hash = hashlib.sha256(file_bytes).hexdigest()
 
-    # Check deduplication before quotas or Mistral API calls
+    # Check deduplication before quotas or embedding API calls
     try:
         existing_doc = find_document_by_hash(user_id, content_hash)
         if existing_doc:
             return {
-                "message": "This PDF is already uploaded in your workspace.",
+                "message": "This PDF is already uploaded in your library.",
                 "pdf_id": existing_doc["pdf_id"],
                 "document": existing_doc,
                 "deduplicated": True,
@@ -169,4 +170,34 @@ def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
         "pdf_id": pdf_id,
         "document": document,
         "deduplicated": False,
+    }
+
+
+def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
+    user_id = current_user["user_id"]
+    result = process_single_pdf_upload(file, user_id)
+    pdf_id = result["pdf_id"]
+    document = result["document"]
+
+    # Ensure a matching single-PDF chat exists (chat_id = pdf_id for backwards compatibility)
+    try:
+        existing_chat, _ = get_chat(pdf_id, user_id)
+        if not existing_chat:
+            existing_chat = create_chat(
+                chat_id=pdf_id,
+                user_id=user_id,
+                title=document.get("filename", "Untitled.pdf"),
+                pdf_ids=[pdf_id],
+            )
+    except PyMongoError as exc:
+        logger.error("Chat creation after upload DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF saved, but could not initialize chat.",
+        ) from exc
+
+    return {
+        **result,
+        "chat_id": existing_chat["chat_id"],
+        "chat": existing_chat,
     }
