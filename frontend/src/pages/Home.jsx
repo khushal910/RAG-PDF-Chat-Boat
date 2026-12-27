@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import DeveloperBadge from "../components/DeveloperBadge.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
 
 const Home = () => {
@@ -18,6 +19,7 @@ const Home = () => {
           </div>
 
           <div className="home-nav-actions">
+            <DeveloperBadge />
             {user ? (
               <>
                 <span className="nav-user-label" title={user.email}>

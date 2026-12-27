@@ -518,6 +518,246 @@ h3 {
   flex-wrap: wrap;
 }
 
+.dev-badge-wrap {
+  position: relative;
+}
+
+.dev-trigger-pill {
+  min-height: 36px;
+  padding: 4px 12px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(22, 32, 51, 0.06);
+  transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
+}
+
+.dev-trigger-pill:hover,
+.dev-trigger-pill.open {
+  border-color: #99d5cb;
+  background: #f8fafc;
+  box-shadow: 0 6px 18px rgba(22, 32, 51, 0.1);
+}
+
+.dev-avatar {
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 1px var(--line);
+  flex-shrink: 0;
+}
+
+.dev-avatar.sm {
+  width: 26px;
+  height: 26px;
+}
+
+.dev-avatar.md {
+  width: 46px;
+  height: 46px;
+}
+
+.dev-avatar.fallback {
+  display: grid;
+  place-items: center;
+  background: #e6f4f1;
+  color: var(--brand-strong);
+  font-weight: 800;
+  font-size: 0.72rem;
+}
+
+.dev-avatar.md.fallback {
+  font-size: 0.95rem;
+}
+
+.dev-trigger-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.84rem;
+  line-height: 1;
+}
+
+.dev-trigger-text strong {
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.dev-trigger-sub {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.dev-trigger-chevron {
+  color: var(--muted);
+  transition: transform 180ms ease;
+}
+
+.dev-trigger-pill.open .dev-trigger-chevron {
+  transform: rotate(180deg);
+}
+
+.dev-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 50;
+  width: min(390px, calc(100vw - 24px));
+  padding: 18px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  box-shadow: 0 22px 54px rgba(22, 32, 51, 0.16);
+  animation: dev-popover-in 160ms ease-out;
+}
+
+.dev-popover-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid #edf2f7;
+}
+
+.dev-popover-header strong {
+  display: block;
+  color: var(--ink);
+  font-size: 0.96rem;
+  line-height: 1.2;
+}
+
+.dev-popover-header span {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.dev-source-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid #99d5cb;
+  background: #f0fdfa;
+  color: var(--brand-strong);
+  font-size: 0.73rem;
+  font-weight: 800;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.dev-source-pill:hover {
+  background: #ccfbf1;
+}
+
+.dev-profile-card {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid #e6edf5;
+  background: #fcfdfe;
+}
+
+.dev-profile-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dev-profile-identity {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.dev-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dev-name-row strong {
+  color: var(--ink);
+  font-size: 0.96rem;
+}
+
+.dev-role-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #15803d;
+  font-size: 0.7rem;
+  font-weight: 800;
+}
+
+.dev-role-subtitle {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.dev-bio {
+  margin: 12px 0 0;
+  color: #334155;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  font-style: italic;
+}
+
+.dev-profile-footer {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #edf2f7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dev-social-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--brand-strong);
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.dev-social-link:hover {
+  text-decoration: underline;
+}
+
+.dev-portfolio-link {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.dev-portfolio-link:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+@keyframes dev-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .nav-user-label {
   color: var(--muted);
   font-size: 0.88rem;
@@ -2087,5 +2327,13 @@ h3 {
 
   .auth-card {
     padding: 24px;
+  }
+
+  .dev-popover {
+    position: fixed;
+    top: 72px;
+    left: 12px;
+    right: 12px;
+    width: auto;
   }
 }
