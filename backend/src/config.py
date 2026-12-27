@@ -68,6 +68,19 @@ JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 SESSION_EXPIRE_DAYS = int(os.getenv("SESSION_EXPIRE_DAYS", "7"))
 
+# Email OTP Password Reset (Brevo transactional email API)
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "").strip()
+BREVO_SENDER_NAME = os.getenv("BREVO_SENDER_NAME", "RAG PDF Chat").strip() or "RAG PDF Chat"
+EMAIL_TIMEOUT_SECONDS = float(os.getenv("EMAIL_TIMEOUT_SECONDS", "15"))
+OTP_HASH_SECRET = os.getenv("OTP_HASH_SECRET", "").strip() or JWT_SECRET_KEY
+OTP_EXPIRE_MINUTES = int(os.getenv("OTP_EXPIRE_MINUTES", "10"))
+OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "60"))
+OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
+OTP_MAX_SENDS_PER_HOUR = int(os.getenv("OTP_MAX_SENDS_PER_HOUR", "5"))
+RESET_TOKEN_EXPIRE_MINUTES = int(os.getenv("RESET_TOKEN_EXPIRE_MINUTES", "10"))
+IS_EMAIL_CONFIGURED = bool(BREVO_API_KEY and BREVO_SENDER_EMAIL)
+
 ACCESS_COOKIE_NAME = os.getenv("ACCESS_COOKIE_NAME", "access_token").strip() or "access_token"
 REFRESH_COOKIE_NAME = os.getenv("REFRESH_COOKIE_NAME", "refresh_token").strip() or "refresh_token"
 COOKIE_SECURE = _parse_bool(os.getenv("COOKIE_SECURE"), IS_PRODUCTION)

@@ -2,11 +2,14 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
 from src.controller.auth_controller import (
+    forgot_password_controller,
     login_controller,
     logout_all_controller,
     logout_controller,
     refresh_controller,
     register_controller,
+    reset_password_controller,
+    verify_reset_otp_controller,
 )
 from src.utils.auth_dep import get_current_user
 from src.utils.rate_limit import limiter
@@ -28,6 +31,20 @@ class LoginRequest(BaseModel):
 
 class RefreshTokenRequest(BaseModel):
     refresh_token: str | None = Field(default=None, max_length=256)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class VerifyResetOtpRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(..., pattern=r"^\d{6}$")
+
+
+class ResetPasswordRequest(BaseModel):
+    reset_token: str = Field(..., min_length=16, max_length=256)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 @auth_router.post("/register", status_code=201)
@@ -85,6 +102,39 @@ def logout_all(
     _: None = Depends(require_csrf_header),
 ):
     return logout_all_controller(response, current_user)
+
+
+@auth_router.post("/forgot-password")
+@limiter.limit("5/minute;15/hour")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    response: Response,
+    _: None = Depends(require_csrf_header),
+):
+    return forgot_password_controller(request, str(payload.email))
+
+
+@auth_router.post("/verify-reset-otp")
+@limiter.limit("10/minute;30/hour")
+def verify_reset_otp(
+    payload: VerifyResetOtpRequest,
+    request: Request,
+    response: Response,
+    _: None = Depends(require_csrf_header),
+):
+    return verify_reset_otp_controller(str(payload.email), payload.otp)
+
+
+@auth_router.post("/reset-password")
+@limiter.limit("10/minute;20/hour")
+def reset_password(
+    payload: ResetPasswordRequest,
+    request: Request,
+    response: Response,
+    _: None = Depends(require_csrf_header),
+):
+    return reset_password_controller(response, payload.reset_token, payload.new_password)
 
 
 @auth_router.get("/me")

@@ -59,6 +59,16 @@ def _ensure_indexes(db: Database) -> None:
     db["sessions"].create_index([("user_id", ASCENDING)])
     db["sessions"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
+    # Password reset OTPs & single-use reset tokens (TTL indexes auto-clean expired entries)
+    db["password_reset_otps"].create_index([("otp_id", ASCENDING)], unique=True)
+    db["password_reset_otps"].create_index([("email", ASCENDING), ("created_at", DESCENDING)])
+    db["password_reset_otps"].create_index([("user_id", ASCENDING)])
+    db["password_reset_otps"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
+
+    db["password_reset_tokens"].create_index([("token_hash", ASCENDING)], unique=True)
+    db["password_reset_tokens"].create_index([("user_id", ASCENDING)])
+    db["password_reset_tokens"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
+
     # Documents, chunks, messages (all scoped by user_id)
     db["documents"].create_index([("pdf_id", ASCENDING)], unique=True)
     db["documents"].create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
@@ -230,6 +240,127 @@ def revoke_all_user_sessions(user_id: str) -> int:
         {"$set": {"revoked": True, "last_used_at": _utc_now()}},
     )
     return result.modified_count
+
+
+# ---------- Password Reset OTPs & Tokens ----------
+
+def count_recent_otps(email: str, since: datetime) -> int:
+    db = get_db()
+    return db["password_reset_otps"].count_documents(
+        {"email": email, "created_at": {"$gte": since}}
+    )
+
+
+def get_latest_otp(email: str) -> dict[str, Any] | None:
+    db = get_db()
+    return db["password_reset_otps"].find_one(
+        {"email": email},
+        {"_id": 0},
+        sort=[("created_at", DESCENDING)],
+    )
+
+
+def get_active_password_reset_otp(email: str) -> dict[str, Any] | None:
+    db = get_db()
+    return db["password_reset_otps"].find_one(
+        {"email": email, "used": False},
+        {"_id": 0},
+        sort=[("created_at", DESCENDING)],
+    )
+
+
+def create_password_reset_otp(
+    otp_id: str,
+    user_id: str,
+    email: str,
+    otp_hash: str,
+    expires_at: datetime,
+    ip_address: str = "",
+) -> dict[str, Any]:
+    db = get_db()
+    now = _utc_now()
+    # Invalidate any older unused OTPs for this account so only the latest code works
+    db["password_reset_otps"].update_many(
+        {"user_id": user_id, "used": False},
+        {"$set": {"used": True, "invalidated_at": now}},
+    )
+    doc = {
+        "otp_id": otp_id,
+        "user_id": user_id,
+        "email": email,
+        "otp_hash": otp_hash,
+        "attempts": 0,
+        "used": False,
+        "ip_address": (ip_address or "")[:64],
+        "created_at": now,
+        "expires_at": expires_at,
+    }
+    db["password_reset_otps"].insert_one(doc)
+    return doc
+
+
+def delete_password_reset_otp(otp_id: str) -> None:
+    db = get_db()
+    db["password_reset_otps"].delete_one({"otp_id": otp_id})
+
+
+def increment_otp_attempts(otp_id: str, max_attempts: int) -> int:
+    db = get_db()
+    updated = db["password_reset_otps"].find_one_and_update(
+        {"otp_id": otp_id, "used": False},
+        {"$inc": {"attempts": 1}},
+        projection={"_id": 0, "attempts": 1},
+        return_document=True,
+    )
+    attempts = int(updated.get("attempts", 0)) if updated else max_attempts
+    if attempts >= max_attempts:
+        db["password_reset_otps"].update_one(
+            {"otp_id": otp_id},
+            {"$set": {"used": True, "locked_at": _utc_now()}},
+        )
+    return attempts
+
+
+def consume_password_reset_otp(otp_id: str) -> dict[str, Any] | None:
+    db = get_db()
+    return db["password_reset_otps"].find_one_and_update(
+        {"otp_id": otp_id, "used": False},
+        {"$set": {"used": True, "verified_at": _utc_now()}},
+        projection={"_id": 0},
+        return_document=True,
+    )
+
+
+def create_password_reset_token(
+    user_id: str,
+    token_hash: str,
+    expires_at: datetime,
+) -> None:
+    db = get_db()
+    now = _utc_now()
+    db["password_reset_tokens"].update_many(
+        {"user_id": user_id, "used": False},
+        {"$set": {"used": True, "invalidated_at": now}},
+    )
+    db["password_reset_tokens"].insert_one(
+        {
+            "user_id": user_id,
+            "token_hash": token_hash,
+            "used": False,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+    )
+
+
+def consume_password_reset_token(token_hash: str, now: datetime) -> dict[str, Any] | None:
+    db = get_db()
+    return db["password_reset_tokens"].find_one_and_update(
+        {"token_hash": token_hash, "used": False, "expires_at": {"$gt": now}},
+        {"$set": {"used": True, "consumed_at": now}},
+        projection={"_id": 0},
+        return_document=True,
+    )
 
 
 # ---------- Documents, Chunks & Messages (strictly user-scoped) ----------

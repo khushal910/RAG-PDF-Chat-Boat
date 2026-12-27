@@ -13,6 +13,7 @@ from src.config import (
     ALLOWED_ORIGINS,
     ALLOWED_ORIGIN_REGEX,
     IS_AI_CONFIGURED,
+    IS_EMAIL_CONFIGURED,
     IS_PRODUCTION,
     JWT_SECRET_KEY,
     MONGODB_URI,
@@ -124,6 +125,7 @@ def health_ready():
         "ai_provider": AI_PROVIDER,
         "ai_configured": ai_ok,
         "auth_configured": jwt_ok,
+        "email_configured": IS_EMAIL_CONFIGURED,
     }
     status_code = 200 if mongo_ok else 503
     return JSONResponse(content=payload, status_code=status_code)

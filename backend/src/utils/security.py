@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -16,7 +17,10 @@ from src.config import (
     COOKIE_SECURE,
     JWT_ALGORITHM,
     JWT_SECRET_KEY,
+    OTP_EXPIRE_MINUTES,
+    OTP_HASH_SECRET,
     REFRESH_COOKIE_NAME,
+    RESET_TOKEN_EXPIRE_MINUTES,
     SESSION_EXPIRE_DAYS,
 )
 
@@ -55,6 +59,46 @@ def generate_refresh_token() -> str:
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def generate_otp_code() -> str:
+    """Cryptographically secure 6-digit numeric OTP."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def _require_otp_secret() -> str:
+    secret = OTP_HASH_SECRET or JWT_SECRET_KEY
+    if not secret or len(secret) < 32:
+        raise RuntimeError(
+            "OTP_HASH_SECRET or JWT_SECRET_KEY must be set to at least 32 characters."
+        )
+    return secret
+
+
+def hash_otp_code(email: str, otp_code: str) -> str:
+    """Keyed HMAC-SHA256 bound to email so 6-digit OTPs resist offline brute force."""
+    key = _require_otp_secret().encode("utf-8")
+    message = f"{email.strip().lower()}:{otp_code.strip()}".encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def verify_otp_hash(email: str, otp_code: str, expected_hash: str) -> bool:
+    if not expected_hash or not otp_code:
+        return False
+    actual_hash = hash_otp_code(email, otp_code)
+    return hmac.compare_digest(actual_hash, expected_hash)
+
+
+def otp_expiry_from_now() -> datetime:
+    return utc_now() + timedelta(minutes=OTP_EXPIRE_MINUTES)
+
+
+def generate_reset_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def reset_token_expiry_from_now() -> datetime:
+    return utc_now() + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES)
 
 
 def _require_jwt_secret() -> str:
