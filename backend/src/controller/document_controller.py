@@ -1,16 +1,35 @@
 import logging
+import re
 
 from fastapi import HTTPException, status
 from pymongo.errors import PyMongoError
 
-from src.utils.mongo_db import delete_document, get_document, get_messages, list_documents
+from src.utils.mongo_db import (
+    clear_document_messages,
+    delete_document,
+    get_document,
+    get_messages,
+    list_documents,
+    rename_document,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def list_pdfs_controller(current_user: dict, limit: int = 50) -> dict:
+def _sanitize_title(raw_title: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", (raw_title or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Document name cannot be empty.",
+        )
+    return cleaned[:160]
+
+
+def list_pdfs_controller(current_user: dict, limit: int = 50, search: str = "") -> dict:
     try:
-        documents = list_documents(current_user["user_id"], limit=limit)
+        documents = list_documents(current_user["user_id"], limit=limit, search=search)
     except PyMongoError as exc:
         logger.error("List PDFs DB error: %s", exc)
         raise HTTPException(
@@ -40,6 +59,43 @@ def get_pdf_detail_controller(pdf_id: str, current_user: dict) -> dict:
     return {
         "document": document,
         "messages": messages,
+    }
+
+
+def rename_pdf_controller(pdf_id: str, filename: str, current_user: dict) -> dict:
+    clean_title = _sanitize_title(filename)
+    try:
+        updated = rename_document(pdf_id, current_user["user_id"], clean_title)
+    except PyMongoError as exc:
+        logger.error("Rename PDF DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from exc
+
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found.")
+
+    return {"document": updated}
+
+
+def clear_pdf_messages_controller(pdf_id: str, current_user: dict) -> dict:
+    try:
+        deleted_count = clear_document_messages(pdf_id, current_user["user_id"])
+    except PyMongoError as exc:
+        logger.error("Clear messages DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from exc
+
+    if deleted_count is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found.")
+
+    return {
+        "message": "Chat history cleared.",
+        "pdf_id": pdf_id,
+        "deleted_messages": deleted_count,
     }
 
 

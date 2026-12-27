@@ -98,7 +98,15 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _serialize_document(doc: dict[str, Any]) -> dict[str, Any]:
+def _serialize_document(
+    doc: dict[str, Any],
+    stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    last_message = ""
+    if stats and stats.get("last_message"):
+        compact = " ".join(str(stats["last_message"]).split())
+        last_message = compact[:120] + ("…" if len(compact) > 120 else "")
+
     return {
         "pdf_id": doc["pdf_id"],
         "filename": doc.get("filename", "Untitled.pdf"),
@@ -106,6 +114,10 @@ def _serialize_document(doc: dict[str, Any]) -> dict[str, Any]:
         "page_count": doc.get("page_count", 0),
         "chunk_count": doc.get("chunk_count", 0),
         "status": doc.get("status", "ready"),
+        "message_count": int(stats.get("message_count", 0)) if stats else 0,
+        "last_message": last_message,
+        "last_message_role": stats.get("last_message_role", "") if stats else "",
+        "last_message_at": _serialize_datetime(stats.get("last_message_at")) if stats else None,
         "created_at": _serialize_datetime(doc.get("created_at")),
         "updated_at": _serialize_datetime(doc.get("updated_at")),
     }
@@ -300,22 +312,75 @@ def store_document_and_chunks(
     return _serialize_document(document)
 
 
-def list_documents(user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+def list_documents(user_id: str, limit: int = 50, search: str = "") -> list[dict[str, Any]]:
     db = get_db()
     safe_limit = max(1, min(limit, 100))
-    cursor = (
+    query: dict[str, Any] = {"user_id": user_id, "status": "ready"}
+    clean_search = (search or "").strip()
+    if clean_search:
+        import re
+        query["filename"] = {"$regex": re.escape(clean_search), "$options": "i"}
+
+    docs = list(
         db["documents"]
-        .find({"user_id": user_id, "status": "ready"}, {"_id": 0})
+        .find(query, {"_id": 0})
         .sort("updated_at", DESCENDING)
         .limit(safe_limit)
     )
-    return [_serialize_document(doc) for doc in cursor]
+    if not docs:
+        return []
+
+    pdf_ids = [doc["pdf_id"] for doc in docs]
+    message_stats: dict[str, dict[str, Any]] = {}
+    pipeline = [
+        {"$match": {"user_id": user_id, "pdf_id": {"$in": pdf_ids}}},
+        {"$sort": {"created_at": DESCENDING}},
+        {
+            "$group": {
+                "_id": "$pdf_id",
+                "message_count": {"$sum": 1},
+                "last_message": {"$first": "$content"},
+                "last_message_role": {"$first": "$role"},
+                "last_message_at": {"$first": "$created_at"},
+            }
+        },
+    ]
+    for row in db["messages"].aggregate(pipeline):
+        message_stats[row["_id"]] = row
+
+    return [_serialize_document(doc, message_stats.get(doc["pdf_id"])) for doc in docs]
 
 
 def get_document(pdf_id: str, user_id: str) -> dict[str, Any] | None:
     db = get_db()
     doc = db["documents"].find_one({"pdf_id": pdf_id, "user_id": user_id}, {"_id": 0})
-    return _serialize_document(doc) if doc else None
+    if not doc:
+        return None
+    message_count = db["messages"].count_documents({"pdf_id": pdf_id, "user_id": user_id})
+    return _serialize_document(doc, {"message_count": message_count})
+
+
+def rename_document(pdf_id: str, user_id: str, filename: str) -> dict[str, Any] | None:
+    db = get_db()
+    doc = db["documents"].find_one_and_update(
+        {"pdf_id": pdf_id, "user_id": user_id},
+        {"$set": {"filename": filename}},
+        projection={"_id": 0},
+        return_document=True,
+    )
+    if not doc:
+        return None
+    message_count = db["messages"].count_documents({"pdf_id": pdf_id, "user_id": user_id})
+    return _serialize_document(doc, {"message_count": message_count})
+
+
+def clear_document_messages(pdf_id: str, user_id: str) -> int | None:
+    db = get_db()
+    existing = db["documents"].find_one({"pdf_id": pdf_id, "user_id": user_id}, {"_id": 1})
+    if not existing:
+        return None
+    result = db["messages"].delete_many({"pdf_id": pdf_id, "user_id": user_id})
+    return result.deleted_count
 
 
 def delete_document(pdf_id: str, user_id: str) -> bool:
