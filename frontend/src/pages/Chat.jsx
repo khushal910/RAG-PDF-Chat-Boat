@@ -656,9 +656,8 @@ const Chat = () => {
 
               {hasNoAttachedPdfs && (
                 <div className="no-pdfs-banner" role="status">
-                  No PDFs are currently attached to this chat. Click{" "}
-                  <strong>PDFs (0)</strong> at the top right to upload or add documents from your
-                  library.
+                  No PDFs are currently in this chat. Click <strong>PDFs (0)</strong> at the top
+                  right to upload documents to this conversation.
                 </div>
               )}
 
@@ -756,9 +755,8 @@ const Chat = () => {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 id="delete-modal-title">Delete chat?</h3>
             <p className="lead modal-copy">
-              This will permanently remove <strong>{deleteTarget.title}</strong> and its saved
-              messages. Your uploaded PDFs stay safe in your library and can be reused in other
-              chats.
+              This will permanently remove <strong>{deleteTarget.title}</strong>, its uploaded
+              PDFs, and its saved messages.
             </p>
             <div className="modal-actions">
               <button

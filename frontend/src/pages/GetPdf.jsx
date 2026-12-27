@@ -383,8 +383,8 @@ const GetPdf = () => {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 id="delete-modal-title">Delete chat?</h3>
             <p className="lead modal-copy">
-              This will permanently remove <strong>{deleteTarget.title}</strong> and its saved
-              messages. Your PDFs stay in your library.
+              This will permanently remove <strong>{deleteTarget.title}</strong>, its uploaded
+              PDFs, and its saved messages.
             </p>
             <div className="modal-actions">
               <button

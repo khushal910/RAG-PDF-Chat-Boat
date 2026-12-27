@@ -22,8 +22,6 @@ const ChatPdfsDrawer = ({
   disabled = false,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const [libraryDocs, setLibraryDocs] = useState([]);
-  const [isLoadingLibrary, setIsLoadingLibrary] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [busyPdfId, setBusyPdfId] = useState("");
   const [uploadResults, setUploadResults] = useState([]);
@@ -32,8 +30,6 @@ const ChatPdfsDrawer = ({
   const containerRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  const attachedIds = new Set(attachedDocuments.map((doc) => doc.pdf_id));
-  const availableFromLibrary = libraryDocs.filter((doc) => !attachedIds.has(doc.pdf_id));
   const remainingSlots = Math.max(0, MAX_PDFS_PER_CHAT - attachedDocuments.length);
 
   useEffect(() => {
@@ -57,31 +53,6 @@ const ChatPdfsDrawer = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen || !API_ENDPOINTS.pdfs) return undefined;
-
-    let cancelled = false;
-    const loadLibrary = async () => {
-      setIsLoadingLibrary(true);
-      try {
-        const response = await apiFetch(`${API_ENDPOINTS.pdfs}?limit=100`);
-        const data = await response.json().catch(() => null);
-        if (!cancelled && response.ok) {
-          setLibraryDocs(Array.isArray(data?.documents) ? data.documents : []);
-        }
-      } catch {
-        // Non-blocking: attached PDFs still display
-      } finally {
-        if (!cancelled) setIsLoadingLibrary(false);
-      }
-    };
-
-    loadLibrary();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, attachedDocuments.length]);
 
   const handleFilesSelected = async (event) => {
     const selected = Array.from(event.target.files || []);
@@ -145,7 +116,10 @@ const ChatPdfsDrawer = ({
         return;
       }
 
-      const combinedResults = [...clientErrors, ...(Array.isArray(data?.results) ? data.results : [])];
+      const combinedResults = [
+        ...clientErrors,
+        ...(Array.isArray(data?.results) ? data.results : []),
+      ];
       setUploadResults(combinedResults);
       if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
         onUpdated(data.chat, data.documents);
@@ -157,32 +131,7 @@ const ChatPdfsDrawer = ({
     }
   };
 
-  const handleAttachFromLibrary = async (pdfId) => {
-    if (!chatId || busyPdfId) return;
-    setError("");
-    setBusyPdfId(pdfId);
-    try {
-      const response = await apiFetch(API_ENDPOINTS.chatPdfsAttach(chatId), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pdf_ids: [pdfId] }),
-      });
-      const data = await response.json().catch(() => null);
-      if (!response.ok) {
-        setError(parseApiError(data, "Could not attach PDF."));
-        return;
-      }
-      if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
-        onUpdated(data.chat, data.documents);
-      }
-    } catch {
-      setError("Could not reach the server.");
-    } finally {
-      setBusyPdfId("");
-    }
-  };
-
-  const handleDetachPdf = async (pdfId) => {
+  const handleDeletePdf = async (pdfId) => {
     if (!chatId || busyPdfId) return;
     setError("");
     setBusyPdfId(pdfId);
@@ -192,7 +141,7 @@ const ChatPdfsDrawer = ({
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
-        setError(parseApiError(data, "Could not remove PDF from chat."));
+        setError(parseApiError(data, "Could not delete PDF from chat."));
         return;
       }
       if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
@@ -237,11 +186,11 @@ const ChatPdfsDrawer = ({
       </button>
 
       {isOpen && (
-        <div className="pdfs-drawer-panel" role="dialog" aria-label="Manage PDFs in this chat">
+        <div className="pdfs-drawer-panel" role="dialog" aria-label="PDFs in this chat">
           <div className="pdfs-drawer-header">
             <div>
               <strong>Chat PDFs ({attachedDocuments.length}/{MAX_PDFS_PER_CHAT})</strong>
-              <span>Answers search across all attached PDFs</span>
+              <span>Private to this chat only</span>
             </div>
             <input
               ref={fileInputRef}
@@ -259,7 +208,7 @@ const ChatPdfsDrawer = ({
               onClick={() => fileInputRef.current?.click()}
             >
               {isUploading && <span className="button-spinner" aria-hidden="true" />}
-              {isUploading ? "Uploading..." : "+ Add PDFs"}
+              {isUploading ? "Uploading..." : "+ Upload PDFs"}
             </button>
           </div>
 
@@ -274,14 +223,14 @@ const ChatPdfsDrawer = ({
               {uploadResults.map((item, idx) => (
                 <div
                   key={`${item.filename}-${idx}`}
-                  className={`upload-result-row ${item.status}`}
+                  className={`upload-result-row ${item.status === "duplicate" ? "attached" : item.status}`}
                 >
                   <strong title={item.filename}>{item.filename}</strong>
                   <span>
                     {item.status === "uploaded"
                       ? "Indexed"
-                      : item.status === "attached"
-                        ? "Reused"
+                      : item.status === "duplicate"
+                        ? "Already in chat"
                         : item.error || "Failed"}
                   </span>
                 </div>
@@ -290,10 +239,11 @@ const ChatPdfsDrawer = ({
           )}
 
           <div className="pdfs-drawer-section">
-            <h4 className="pdfs-section-label">Attached to this chat</h4>
+            <h4 className="pdfs-section-label">Uploaded to this chat</h4>
             {attachedDocuments.length === 0 ? (
               <p className="pdfs-empty-note">
-                No PDFs attached. Upload a PDF or add one from your library below.
+                No PDFs in this chat yet. Click <strong>+ Upload PDFs</strong> to add documents
+                exclusively to this conversation.
               </p>
             ) : (
               <div className="pdfs-list">
@@ -317,55 +267,10 @@ const ChatPdfsDrawer = ({
                         type="button"
                         className="pdf-row-action remove"
                         disabled={Boolean(busyPdfId) || isUploading}
-                        onClick={() => handleDetachPdf(doc.pdf_id)}
-                        title="Remove from this chat (stays in your library)"
+                        onClick={() => handleDeletePdf(doc.pdf_id)}
+                        title="Permanently delete this PDF from this chat"
                       >
-                        {isBusy ? "..." : "Remove"}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="pdfs-drawer-section library">
-            <h4 className="pdfs-section-label">
-              Add from your library{" "}
-              {!isLoadingLibrary && availableFromLibrary.length > 0
-                ? `(${availableFromLibrary.length})`
-                : ""}
-            </h4>
-            {isLoadingLibrary && libraryDocs.length === 0 ? (
-              <p className="pdfs-empty-note">Loading library...</p>
-            ) : availableFromLibrary.length === 0 ? (
-              <p className="pdfs-empty-note">
-                {libraryDocs.length === 0
-                  ? "No other PDFs uploaded yet."
-                  : "All your library PDFs are already attached to this chat."}
-              </p>
-            ) : (
-              <div className="pdfs-list">
-                {availableFromLibrary.map((doc) => {
-                  const isBusy = busyPdfId === doc.pdf_id;
-                  return (
-                    <div className="pdf-row" key={doc.pdf_id}>
-                      <span className="pdf-row-icon muted" aria-hidden="true">PDF</span>
-                      <div className="pdf-row-copy">
-                        <strong title={doc.filename}>{doc.filename}</strong>
-                        <span>
-                          {doc.page_count ? `${doc.page_count}p` : ""}
-                          {doc.page_count && doc.size_bytes ? " · " : ""}
-                          {formatBytes(doc.size_bytes)}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="pdf-row-action add"
-                        disabled={Boolean(busyPdfId) || isUploading || remainingSlots <= 0}
-                        onClick={() => handleAttachFromLibrary(doc.pdf_id)}
-                      >
-                        {isBusy ? "..." : "+ Add"}
+                        {isBusy ? "..." : "Delete"}
                       </button>
                     </div>
                   );
