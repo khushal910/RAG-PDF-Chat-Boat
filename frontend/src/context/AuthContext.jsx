@@ -10,6 +10,7 @@ import {
   setAuthExpiredHandler,
   setAuthTokens,
 } from "../config/api.js";
+import { clearAllChatCache } from "../utils/chatCache.js";
 
 const AuthContext = createContext(null);
 
@@ -19,6 +20,7 @@ export const AuthProvider = ({ children }) => {
 
   const clearUser = useCallback(() => {
     clearAuthTokens();
+    clearAllChatCache();
     setUser(null);
   }, []);
 
@@ -133,6 +135,7 @@ export const AuthProvider = ({ children }) => {
       console.error("Logout request failed:", error);
     } finally {
       clearAuthTokens();
+      clearAllChatCache();
       setUser(null);
     }
   }, []);
@@ -148,6 +151,7 @@ export const AuthProvider = ({ children }) => {
       console.error("Logout-all request failed:", error);
     } finally {
       clearAuthTokens();
+      clearAllChatCache();
       setUser(null);
     }
   }, []);

@@ -1,9 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import HistorySidebar from "../components/HistorySidebar.jsx";
 import MarkdownMessage from "../components/MarkdownMessage.jsx";
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
 import useDocuments from "../hooks/useDocuments.js";
+import {
+  fetchConversationCached,
+  getCachedConversation,
+  isConversationCacheFresh,
+  preloadConversation,
+  setCachedConversation,
+} from "../utils/chatCache.js";
 
 const WELCOME_MESSAGE = {
   role: "assistant",
@@ -50,19 +57,44 @@ const Chat = () => {
   } = useDocuments();
 
   const [input, setInput] = useState("");
-  const [messages, setMessages] = useState([WELCOME_MESSAGE]);
-  const [currentDocument, setCurrentDocument] = useState(null);
-  const [isLoadingChat, setIsLoadingChat] = useState(false);
+  const [chatState, setChatState] = useState(() => {
+    const cached = pdf_id ? getCachedConversation(pdf_id) : null;
+    if (cached) {
+      return {
+        pdfId: pdf_id,
+        document: cached.document,
+        messages: cached.messages.length > 0 ? cached.messages : [WELCOME_MESSAGE],
+      };
+    }
+    return { pdfId: "", document: null, messages: [WELCOME_MESSAGE] };
+  });
+  const [loadingPdfId, setLoadingPdfId] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [copiedKey, setCopiedKey] = useState("");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sendingPdfId, setSendingPdfId] = useState("");
   const [failedState, setFailedState] = useState({ pdfId: "", prompt: "" });
-  const [error, setError] = useState("");
-  const [documentMissing, setDocumentMissing] = useState(false);
+  const [errorState, setErrorState] = useState({ pdfId: "", message: "" });
+  const [missingPdfId, setMissingPdfId] = useState("");
 
-  const isSending = Boolean(pdf_id) && sendingPdfId === pdf_id;
+  // Derive active view synchronously from live state or temporary browser cache (0ms switch)
+  const cachedForRoute = hasPdfId ? getCachedConversation(pdf_id) : null;
+  const isStateSynced = hasPdfId && chatState.pdfId === pdf_id;
+  const messages = useMemo(() => {
+    if (isStateSynced) {
+      return chatState.messages;
+    }
+    if (cachedForRoute && cachedForRoute.messages.length > 0) {
+      return cachedForRoute.messages;
+    }
+    return [WELCOME_MESSAGE];
+  }, [isStateSynced, chatState.messages, cachedForRoute]);
+  const currentDocument = isStateSynced ? chatState.document : cachedForRoute?.document || null;
+  const isLoadingChat = hasPdfId && loadingPdfId === pdf_id && !isStateSynced && !cachedForRoute;
+  const documentMissing = hasPdfId && missingPdfId === pdf_id;
+  const error = hasPdfId && errorState.pdfId === pdf_id ? errorState.message : "";
+  const isSending = hasPdfId && sendingPdfId === pdf_id;
   const failedPrompt = failedState.pdfId === pdf_id ? failedState.prompt : "";
   const hasUserMessages = messages.some((msg) => msg.role === "user");
   const displayedDocument = hasPdfId
@@ -70,6 +102,10 @@ const Chat = () => {
       ? currentDocument
       : documents.find((doc) => doc.pdf_id === pdf_id) || null
     : null;
+
+  const setError = (message) => {
+    setErrorState({ pdfId: pdf_id || "", message: message || "" });
+  };
 
   const messagesEndRef = useRef(null);
   const chatAbortRef = useRef(null);
@@ -104,63 +140,86 @@ const Chat = () => {
       return;
     }
 
-    const controller = new AbortController();
+    const requestPdfId = pdf_id;
+    const cached = getCachedConversation(requestPdfId);
+    const shouldSkipNetwork = cached && isConversationCacheFresh(requestPdfId);
+    let cancelled = false;
 
     const loadConversation = async () => {
-      setIsLoadingChat(true);
-      setError("");
-      setDocumentMissing(false);
-      try {
-        const response = await apiFetch(API_ENDPOINTS.pdfDetail(pdf_id), {
-          signal: controller.signal,
+      if (shouldSkipNetwork) {
+        setChatState({
+          pdfId: requestPdfId,
+          document: cached.document,
+          messages: cached.messages.length > 0 ? cached.messages : [WELCOME_MESSAGE],
         });
-        const data = await response.json().catch(() => null);
-
-        if (controller.signal.aborted) return;
-
-        if (response.status === 401) {
-          navigate("/login", { replace: true, state: { from: `/chat/${pdf_id}` } });
-          return;
-        }
-
-        if (response.status === 404) {
-          setCurrentDocument(null);
-          setDocumentMissing(true);
-          setMessages([WELCOME_MESSAGE]);
-          setError("This PDF was not found. Upload a new PDF or pick one from History.");
-          return;
-        }
-
-        if (!response.ok) {
-          throw new Error(parseApiError(data, "Could not load conversation history."));
-        }
-
-        setCurrentDocument(data?.document || null);
-        const savedMessages = Array.isArray(data?.messages) ? data.messages : [];
-        setMessages(savedMessages.length > 0 ? savedMessages : [WELCOME_MESSAGE]);
-      } catch (requestError) {
-        if (requestError.name !== "AbortError") {
-          setError(requestError.message || "Could not load conversation history.");
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsLoadingChat(false);
-        }
+        setErrorState({ pdfId: "", message: "" });
+        setMissingPdfId("");
+        return;
       }
+
+      if (!cached) {
+        setLoadingPdfId(requestPdfId);
+      }
+
+      const result = await fetchConversationCached(requestPdfId);
+
+      if (cancelled || activePdfIdRef.current !== requestPdfId) {
+        return;
+      }
+
+      setLoadingPdfId((current) => (current === requestPdfId ? "" : current));
+
+      if (result.status === 401) {
+        navigate("/login", { replace: true, state: { from: `/chat/${requestPdfId}` } });
+        return;
+      }
+
+      if (result.status === 404) {
+        setMissingPdfId(requestPdfId);
+        setChatState({ pdfId: requestPdfId, document: null, messages: [WELCOME_MESSAGE] });
+        setErrorState({ pdfId: requestPdfId, message: result.error });
+        return;
+      }
+
+      if (!result.ok) {
+        // Keep showing cached messages if background revalidation fails transiently
+        if (!cached) {
+          setErrorState({
+            pdfId: requestPdfId,
+            message: result.error || "Could not load conversation history.",
+          });
+        }
+        return;
+      }
+
+      setMissingPdfId("");
+      setErrorState({ pdfId: "", message: "" });
+      setChatState({
+        pdfId: requestPdfId,
+        document: result.document,
+        messages: result.messages.length > 0 ? result.messages : [WELCOME_MESSAGE],
+      });
     };
 
     loadConversation();
 
     return () => {
-      controller.abort();
+      cancelled = true;
     };
   }, [hasPdfId, pdf_id, navigate]);
 
   const handleRename = async (targetPdfId, newFilename) => {
     const result = await renameDocument(targetPdfId, newFilename);
     if (result.ok && targetPdfId === pdf_id && result.document) {
-      setCurrentDocument((prev) =>
-        prev ? { ...prev, filename: result.document.filename } : result.document,
+      setChatState((prev) =>
+        prev.pdfId === targetPdfId
+          ? {
+              ...prev,
+              document: prev.document
+                ? { ...prev.document, filename: result.document.filename }
+                : result.document,
+            }
+          : prev,
       );
     }
     return result;
@@ -216,6 +275,17 @@ const Chat = () => {
     }
 
     const requestPdfId = pdf_id;
+    const baseMessages =
+      chatState.pdfId === requestPdfId
+        ? chatState.messages
+        : cachedForRoute && cachedForRoute.messages.length > 0
+          ? cachedForRoute.messages
+          : [WELCOME_MESSAGE];
+    const baseDocument =
+      chatState.pdfId === requestPdfId
+        ? chatState.document
+        : cachedForRoute?.document || displayedDocument;
+
     const controller = new AbortController();
     chatAbortRef.current = controller;
 
@@ -223,11 +293,20 @@ const Chat = () => {
     setError("");
     setFailedState({ pdfId: "", prompt: "" });
     setSendingPdfId(requestPdfId);
+
+    const optimisticMessages = appendUserMessage
+      ? [
+          ...baseMessages,
+          { role: "user", content: message, sources: [], created_at: new Date().toISOString() },
+        ]
+      : baseMessages;
+
     if (appendUserMessage) {
-      setMessages((currentMessages) => [
-        ...currentMessages,
-        { role: "user", content: message, sources: [], created_at: new Date().toISOString() },
-      ]);
+      setChatState({
+        pdfId: requestPdfId,
+        document: baseDocument,
+        messages: optimisticMessages,
+      });
     }
 
     try {
@@ -255,7 +334,7 @@ const Chat = () => {
       }
 
       if (response.status === 404) {
-        setDocumentMissing(true);
+        setMissingPdfId(requestPdfId);
         fetchDocuments();
         throw new Error(parseApiError(data, "This PDF was deleted. Please pick another document."));
       }
@@ -269,18 +348,25 @@ const Chat = () => {
         throw new Error("Backend did not return a chat message.");
       }
 
-      setMessages((currentMessages) => [
-        ...currentMessages,
-        {
-          role: "assistant",
-          content: assistantMessage,
-          sources: Array.isArray(data?.sources) ? data.sources : [],
-          created_at: new Date().toISOString(),
-        },
-      ]);
-      setCurrentDocument((prev) =>
-        prev ? { ...prev, message_count: (prev.message_count || 0) + 2 } : prev,
-      );
+      const nextAssistant = {
+        role: "assistant",
+        content: assistantMessage,
+        sources: Array.isArray(data?.sources) ? data.sources : [],
+        created_at: new Date().toISOString(),
+      };
+      const updatedMessages = [...optimisticMessages, nextAssistant];
+      const updatedDocument = baseDocument
+        ? { ...baseDocument, message_count: (baseDocument.message_count || 0) + 2 }
+        : null;
+
+      setChatState({
+        pdfId: requestPdfId,
+        document: updatedDocument,
+        messages: updatedMessages,
+      });
+      // Save only real persisted turns (exclude welcome placeholder) into browser cache
+      const persistable = updatedMessages.filter((msg) => msg !== WELCOME_MESSAGE);
+      setCachedConversation(requestPdfId, updatedDocument, persistable);
       fetchDocuments();
     } catch (requestError) {
       if (requestError.name === "AbortError" || activePdfIdRef.current !== requestPdfId) {
@@ -455,6 +541,8 @@ const Chat = () => {
                       type="button"
                       key={doc.pdf_id}
                       className="recent-card"
+                      onMouseEnter={() => preloadConversation(doc.pdf_id)}
+                      onFocus={() => preloadConversation(doc.pdf_id)}
                       onClick={() => navigate(`/chat/${doc.pdf_id}`)}
                     >
                       <strong title={doc.filename}>{doc.filename}</strong>

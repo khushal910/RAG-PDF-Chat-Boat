@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import HistorySidebar from "../components/HistorySidebar.jsx";
 import { API_ENDPOINTS, MAX_UPLOAD_SIZE_MB, apiFetch, parseApiError } from "../config/api.js";
 import useDocuments from "../hooks/useDocuments.js";
+import { setCachedConversation, setCachedDocuments } from "../utils/chatCache.js";
 
 const GetPdf = () => {
   const [pdfFile, setPdfFile] = useState(null);
@@ -127,6 +128,14 @@ const GetPdf = () => {
       if (!response.ok || !data?.pdf_id) {
         setError(parseApiError(data, "Upload failed. Please try again."));
         return;
+      }
+
+      if (data.document && !data.deduplicated) {
+        setCachedConversation(data.pdf_id, data.document, []);
+        setCachedDocuments([
+          data.document,
+          ...documents.filter((doc) => doc.pdf_id !== data.pdf_id),
+        ]);
       }
 
       navigate(`/chat/${data.pdf_id}`);

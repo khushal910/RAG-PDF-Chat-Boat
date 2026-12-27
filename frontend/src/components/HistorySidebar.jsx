@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
+import { preloadConversation } from "../utils/chatCache.js";
 
 const formatBytes = (bytes) => {
   if (!bytes || bytes <= 0) return "";
@@ -95,6 +96,35 @@ const HistorySidebar = ({
   const [editingId, setEditingId] = useState("");
   const [editingValue, setEditingValue] = useState("");
   const [renameError, setRenameError] = useState("");
+  const hoverTimersRef = useRef(new Map());
+
+  const scheduleHoverPreload = (pdfId) => {
+    if (!pdfId || pdfId === activePdfId) return;
+    const timers = hoverTimersRef.current;
+    if (timers.has(pdfId)) return;
+    const id = window.setTimeout(() => {
+      timers.delete(pdfId);
+      preloadConversation(pdfId);
+    }, 60);
+    timers.set(pdfId, id);
+  };
+
+  const cancelHoverPreload = (pdfId) => {
+    const timers = hoverTimersRef.current;
+    const id = timers.get(pdfId);
+    if (id !== undefined) {
+      window.clearTimeout(id);
+      timers.delete(pdfId);
+    }
+  };
+
+  useEffect(() => {
+    const timers = hoverTimersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
 
   const filteredDocuments = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -355,6 +385,10 @@ const HistorySidebar = ({
                     role="button"
                     tabIndex={isEditing ? -1 : 0}
                     className={`history-item ${isActive ? "active" : ""} ${isEditing ? "editing" : ""}`}
+                    onMouseEnter={() => scheduleHoverPreload(doc.pdf_id)}
+                    onMouseLeave={() => cancelHoverPreload(doc.pdf_id)}
+                    onFocus={() => scheduleHoverPreload(doc.pdf_id)}
+                    onTouchStart={() => preloadConversation(doc.pdf_id)}
                     onClick={() => handleSelectDocument(doc.pdf_id)}
                     onKeyDown={(event) => {
                       if (!isEditing && (event.key === "Enter" || event.key === " ")) {
