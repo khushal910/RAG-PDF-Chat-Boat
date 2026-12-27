@@ -42,18 +42,21 @@ const Login = () => {
   };
 
   return (
-    <main className="app-shell">
-      <section className="auth-page">
-        <div className="auth-card">
-          <Link to="/" className="auth-brand">
-            <span className="brand-mark" aria-hidden="true">AI</span>
-            <span>
-              <span className="eyebrow">AI PDF Workspace</span>
-              <strong>RAG PDF Chat</strong>
-            </span>
-          </Link>
+    <main className="auth-shell">
+      <header className="auth-topbar">
+        <Link to="/" className="auth-topbar-brand">
+          <span className="brand-mark" aria-hidden="true">AI</span>
+          <span>
+            <span className="eyebrow">AI PDF Workspace</span>
+            <strong>RAG PDF Chat</strong>
+          </span>
+        </Link>
+      </header>
 
-          <h2>Welcome back</h2>
+      <div className="auth-center">
+        <section className="auth-page">
+          <div className="auth-card">
+            <h2>Welcome back</h2>
           <p className="lead">
             Sign in with your email and password. Sessions stay signed in securely for 7 days.
           </p>
@@ -79,12 +82,7 @@ const Login = () => {
             </label>
 
             <label className="field-group">
-              <span className="field-label-row">
-                <span>Password</span>
-                <Link to="/forgot-password" className="field-link">
-                  Forgot password?
-                </Link>
-              </span>
+              <span>Password</span>
               <div className="password-input-wrap">
                 <input
                   type={showPassword ? "text" : "password"}
@@ -104,6 +102,11 @@ const Login = () => {
                   {showPassword ? "Hide" : "Show"}
                 </button>
               </div>
+              <span className="field-link-below">
+                <Link to="/forgot-password" className="field-link">
+                  Forgot password?
+                </Link>
+              </span>
             </label>
 
             {error && (
@@ -121,8 +124,9 @@ const Login = () => {
           <p className="auth-footer">
             New here? <Link to="/register">Create an account</Link>
           </p>
-        </div>
-      </section>
+          </div>
+        </section>
+      </div>
     </main>
   );
 };
