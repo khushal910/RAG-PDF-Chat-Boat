@@ -18,6 +18,8 @@ export const API_ENDPOINTS = {
   chat: rawChatApi || (apiBaseUrl ? `${apiBaseUrl}/api/chat` : ""),
   pdfs: apiBaseUrl ? `${apiBaseUrl}/api/pdfs` : "",
   pdfDetail: (pdfId) => (apiBaseUrl ? `${apiBaseUrl}/api/pdfs/${encodeURIComponent(pdfId)}` : ""),
+  pdfMessages: (pdfId) =>
+    apiBaseUrl ? `${apiBaseUrl}/api/pdfs/${encodeURIComponent(pdfId)}/messages` : "",
   auth: {
     register: apiBaseUrl ? `${apiBaseUrl}/api/auth/register` : "",
     login: apiBaseUrl ? `${apiBaseUrl}/api/auth/login` : "",

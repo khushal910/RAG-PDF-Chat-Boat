@@ -28,6 +28,18 @@ const router = createBrowserRouter([
     ),
   },
   {
+    path: "/chat",
+    element: (
+      <ProtectedRoute>
+        <Chat />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: "/history",
+    element: <Navigate to="/chat" replace />,
+  },
+  {
     path: "/chat/:pdf_id",
     element: (
       <ProtectedRoute>
