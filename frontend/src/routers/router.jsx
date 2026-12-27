@@ -1,7 +1,10 @@
-import { createBrowserRouter } from "react-router-dom";
-import Home from "../pages/Home.jsx";
-import GetPdf from "../pages/GetPdf.jsx";
+import { Navigate, createBrowserRouter } from "react-router-dom";
+import ProtectedRoute from "../components/ProtectedRoute.jsx";
 import Chat from "../pages/Chat.jsx";
+import GetPdf from "../pages/GetPdf.jsx";
+import Home from "../pages/Home.jsx";
+import Login from "../pages/Login.jsx";
+import Register from "../pages/Register.jsx";
 
 const router = createBrowserRouter([
   {
@@ -9,12 +12,32 @@ const router = createBrowserRouter([
     element: <Home />,
   },
   {
+    path: "/login",
+    element: <Login />,
+  },
+  {
+    path: "/register",
+    element: <Register />,
+  },
+  {
     path: "/get-pdf",
-    element: <GetPdf />,
+    element: (
+      <ProtectedRoute>
+        <GetPdf />
+      </ProtectedRoute>
+    ),
   },
   {
     path: "/chat/:pdf_id",
-    element: <Chat />,
+    element: (
+      <ProtectedRoute>
+        <Chat />
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: "*",
+    element: <Navigate to="/" replace />,
   },
 ]);
 

@@ -1,0 +1,118 @@
+import { useState } from "react";
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext.jsx";
+
+const Login = () => {
+  const { user, isCheckingAuth, login } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const redirectTo = location.state?.from || "/get-pdf";
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  if (!isCheckingAuth && user) {
+    return <Navigate to={redirectTo} replace />;
+  }
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    if (isSubmitting) return;
+
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !password) {
+      setError("Please enter both your email and password.");
+      return;
+    }
+
+    setError("");
+    setIsSubmitting(true);
+    try {
+      await login(cleanEmail, password);
+      navigate(redirectTo, { replace: true });
+    } catch (requestError) {
+      setError(requestError.message || "Could not sign in.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <main className="app-shell">
+      <section className="auth-page">
+        <div className="auth-card">
+          <Link to="/" className="auth-brand">
+            <span className="brand-mark" aria-hidden="true">AI</span>
+            <span>
+              <span className="eyebrow">AI PDF Workspace</span>
+              <strong>RAG PDF Chat</strong>
+            </span>
+          </Link>
+
+          <h2>Welcome back</h2>
+          <p className="lead">
+            Sign in with your email and password. Sessions stay signed in securely for 7 days.
+          </p>
+
+          <form className="auth-form" onSubmit={handleSubmit}>
+            <label className="field-group">
+              <span>Email</span>
+              <input
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                disabled={isSubmitting}
+                required
+              />
+            </label>
+
+            <label className="field-group">
+              <span>Password</span>
+              <div className="password-input-wrap">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  disabled={isSubmitting}
+                  required
+                />
+                <button
+                  type="button"
+                  className="password-toggle"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              </div>
+            </label>
+
+            {error && (
+              <p className="chat-error" role="alert">
+                {error}
+              </p>
+            )}
+
+            <button className="button auth-submit" type="submit" disabled={isSubmitting}>
+              {isSubmitting && <span className="button-spinner" aria-hidden="true" />}
+              {isSubmitting ? "Signing in..." : "Sign in"}
+            </button>
+          </form>
+
+          <p className="auth-footer">
+            New here? <Link to="/register">Create an account</Link>
+          </p>
+        </div>
+      </section>
+    </main>
+  );
+};
+
+export default Login;
