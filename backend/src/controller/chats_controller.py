@@ -17,6 +17,7 @@ from src.utils.mongo_db import (
     get_chat,
     get_chat_messages,
     get_pdf_file_grid_out,
+    list_available_pdfs_for_chat,
     list_chats,
     rename_chat,
 )
@@ -297,9 +298,72 @@ def upload_multiple_pdfs_new_chat_controller(
     }
 
 
+def list_available_pdfs_controller(
+    chat_id: str,
+    current_user: dict,
+    search: str = "",
+    limit: int = 50,
+) -> dict:
+    user_id = current_user["user_id"]
+    try:
+        chat, _ = get_chat(chat_id, user_id)
+        if not chat:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found.")
+        documents = list_available_pdfs_for_chat(user_id, chat_id, search=search, limit=limit)
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        logger.error("List available PDFs DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from exc
+
+    return {"documents": documents}
+
+
+def attach_existing_pdfs_controller(
+    chat_id: str,
+    pdf_ids: list[str],
+    current_user: dict,
+) -> dict:
+    """Adds existing PDFs owned by the same user into this chat via chat_ids[] (zero re-embedding)."""
+    user_id = current_user["user_id"]
+    clean_ids = list(dict.fromkeys([pid.strip() for pid in pdf_ids if pid.strip()]))
+    if not clean_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one PDF to add.",
+        )
+
+    try:
+        chat, _ = get_chat(chat_id, user_id)
+        if not chat:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found.")
+
+        combined_count = len(set(chat.get("pdf_ids") or []) | set(clean_ids))
+        if combined_count > MAX_PDFS_PER_CHAT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"A chat can have at most {MAX_PDFS_PER_CHAT} PDFs.",
+            )
+
+        updated_chat, attached_docs = add_pdf_ids_to_chat(chat_id, user_id, clean_ids)
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        logger.error("Attach existing PDFs DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from exc
+
+    return {"chat": updated_chat, "documents": attached_docs}
+
+
 def delete_pdf_from_chat_controller(chat_id: str, pdf_id: str, current_user: dict) -> dict:
     try:
-        updated_chat, attached_docs, deleted = delete_pdf_from_chat(
+        updated_chat, attached_docs, removed, deleted_permanently = delete_pdf_from_chat(
             chat_id, current_user["user_id"], pdf_id
         )
     except PyMongoError as exc:
@@ -311,10 +375,14 @@ def delete_pdf_from_chat_controller(chat_id: str, pdf_id: str, current_user: dic
 
     if not updated_chat:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found.")
-    if not deleted:
+    if not removed:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found in this chat.")
 
-    return {"chat": updated_chat, "documents": attached_docs}
+    return {
+        "chat": updated_chat,
+        "documents": attached_docs,
+        "deleted_permanently": deleted_permanently,
+    }
 
 
 def get_pdf_file_controller(chat_id: str, pdf_id: str, current_user: dict) -> StreamingResponse:

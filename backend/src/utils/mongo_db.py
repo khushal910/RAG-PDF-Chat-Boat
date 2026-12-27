@@ -71,19 +71,20 @@ def _ensure_indexes(db: Database) -> None:
     db["password_reset_tokens"].create_index([("user_id", ASCENDING)])
     db["password_reset_tokens"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
-    # Documents, chats, chunks, messages (all strictly scoped by user_id + chat_id)
+    # Documents, chats, chunks, messages (all strictly scoped by user_id + chat_ids membership)
     db["documents"].create_index([("pdf_id", ASCENDING)], unique=True)
     db["documents"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING)])
+    db["documents"].create_index([("user_id", ASCENDING), ("chat_ids", ASCENDING)])
     db["documents"].create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
-    db["documents"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING), ("content_hash", ASCENDING)])
+    db["documents"].create_index([("user_id", ASCENDING), ("content_hash", ASCENDING)])
     db["chats"].create_index([("chat_id", ASCENDING)], unique=True)
     db["chats"].create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
     db["chunks"].create_index([("pdf_id", ASCENDING), ("user_id", ASCENDING), ("chunk_index", ASCENDING)])
-    db["chunks"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING), ("pdf_id", ASCENDING)])
+    db["chunks"].create_index([("user_id", ASCENDING), ("chat_ids", ASCENDING), ("pdf_id", ASCENDING)])
     db["messages"].create_index([("pdf_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
     db["messages"].create_index([("chat_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
     db["pdf_files.files"].create_index(
-        [("metadata.user_id", ASCENDING), ("metadata.chat_id", ASCENDING), ("metadata.pdf_id", ASCENDING)]
+        [("metadata.user_id", ASCENDING), ("metadata.chat_ids", ASCENDING), ("metadata.pdf_id", ASCENDING)]
     )
 
 
@@ -122,6 +123,20 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_chat_ids(doc: dict[str, Any]) -> list[str]:
+    raw_list = doc.get("chat_ids")
+    if isinstance(raw_list, list):
+        return list(dict.fromkeys([str(cid) for cid in raw_list if cid]))
+    legacy_cid = doc.get("chat_id")
+    if legacy_cid:
+        return [str(legacy_cid)]
+    return [doc["pdf_id"]] if doc.get("pdf_id") else []
+
+
+def _chat_membership_clause(chat_id: str) -> dict[str, Any]:
+    return {"$or": [{"chat_ids": chat_id}, {"chat_id": chat_id}]}
+
+
 def _serialize_document(
     doc: dict[str, Any],
     stats: dict[str, Any] | None = None,
@@ -130,10 +145,13 @@ def _serialize_document(
     if stats and stats.get("last_message"):
         compact = " ".join(str(stats["last_message"]).split())
         last_message = compact[:120] + ("…" if len(compact) > 120 else "")
+    chat_ids = _extract_chat_ids(doc)
 
     return {
         "pdf_id": doc["pdf_id"],
-        "chat_id": doc.get("chat_id", doc["pdf_id"]),
+        "chat_id": doc.get("chat_id", chat_ids[0] if chat_ids else doc["pdf_id"]),
+        "chat_ids": chat_ids,
+        "shared_chat_count": len(chat_ids),
         "filename": doc.get("filename", "Untitled.pdf"),
         "size_bytes": doc.get("size_bytes", 0),
         "page_count": doc.get("page_count", 0),
@@ -399,14 +417,13 @@ def find_document_by_hash(
     content_hash: str,
     chat_id: str | None = None,
 ) -> dict[str, Any] | None:
+    """Finds an existing ready PDF uploaded by this user so we can reuse its embeddings without duplicating."""
     db = get_db()
     query: dict[str, Any] = {
         "user_id": user_id,
         "content_hash": content_hash,
         "status": "ready",
     }
-    if chat_id:
-        query["chat_id"] = chat_id
     doc = db["documents"].find_one(query, {"_id": 0})
     return _serialize_document(doc) if doc else None
 
@@ -428,6 +445,7 @@ def store_pdf_file_gridfs(
         metadata={
             "user_id": user_id,
             "chat_id": chat_id,
+            "chat_ids": [chat_id],
             "pdf_id": pdf_id,
             "filename": filename,
         },
@@ -466,6 +484,7 @@ def store_document_and_chunks(
     document = {
         "user_id": user_id,
         "chat_id": scoped_chat_id,
+        "chat_ids": [scoped_chat_id],
         "pdf_id": pdf_id,
         "filename": filename,
         "size_bytes": size_bytes,
@@ -492,6 +511,7 @@ def store_document_and_chunks(
             {
                 "user_id": user_id,
                 "chat_id": scoped_chat_id,
+                "chat_ids": [scoped_chat_id],
                 "pdf_id": pdf_id,
                 "chunk_index": record["chunk_index"],
                 "page_number": record["page_number"],
@@ -521,11 +541,15 @@ def store_document_and_chunks(
 
 
 def get_pdf_file_grid_out(user_id: str, chat_id: str, pdf_id: str):
-    """Returns a GridOut stream strictly owned by (user_id, chat_id, pdf_id), or None."""
+    """Returns a GridOut stream strictly owned by user_id and linked to chat_id."""
     db = get_db()
-    # Verify document record belongs to this exact user & chat first
     doc = db["documents"].find_one(
-        {"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id, "status": "ready"},
+        {
+            "user_id": user_id,
+            "pdf_id": pdf_id,
+            "status": "ready",
+            **_chat_membership_clause(chat_id),
+        },
         {"_id": 0, "filename": 1, "has_file": 1},
     )
     if not doc:
@@ -534,8 +558,11 @@ def get_pdf_file_grid_out(user_id: str, chat_id: str, pdf_id: str):
     grid_file = fs.find_one(
         {
             "metadata.user_id": user_id,
-            "metadata.chat_id": chat_id,
             "metadata.pdf_id": pdf_id,
+            "$or": [
+                {"metadata.chat_ids": chat_id},
+                {"metadata.chat_id": chat_id},
+            ],
         }
     )
     if grid_file is None:
@@ -580,7 +607,7 @@ def list_documents(
     safe_limit = max(1, min(limit, 100))
     query: dict[str, Any] = {"user_id": user_id, "status": "ready"}
     if chat_id:
-        query["chat_id"] = chat_id
+        query.update(_chat_membership_clause(chat_id))
     clean_search = (search or "").strip()
     if clean_search:
         import re
@@ -769,9 +796,116 @@ def _get_documents_map(
         "status": "ready",
     }
     if chat_id:
-        query["chat_id"] = chat_id
+        query.update(_chat_membership_clause(chat_id))
     docs = db["documents"].find(query, {"_id": 0})
     return {doc["pdf_id"]: _serialize_document(doc) for doc in docs}
+
+
+def list_available_pdfs_for_chat(
+    user_id: str,
+    chat_id: str,
+    search: str = "",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Lists this user's PDFs from other chats (not yet added to `chat_id`) for zero-re-embed reuse."""
+    _ensure_legacy_chats_for_user(user_id)
+    db = get_db()
+    safe_limit = max(1, min(limit, 100))
+    query: dict[str, Any] = {
+        "user_id": user_id,
+        "status": "ready",
+        "chat_ids": {"$ne": chat_id},
+        "chat_id": {"$ne": chat_id},
+    }
+    clean_search = (search or "").strip()
+    if clean_search:
+        import re
+        query["filename"] = {"$regex": re.escape(clean_search), "$options": "i"}
+
+    cursor = db["documents"].find(query, {"_id": 0}).sort("updated_at", DESCENDING).limit(safe_limit)
+    results = []
+    for doc in cursor:
+        if chat_id in _extract_chat_ids(doc):
+            continue
+        results.append(_serialize_document(doc))
+    return results
+
+
+def _link_pdf_to_chat_docs(db: Database, user_id: str, chat_id: str, pdf_id: str) -> None:
+    """Adds `chat_id` into `chat_ids[]` on document, all its chunks, and GridFS metadata (no re-embedding)."""
+    existing_doc = db["documents"].find_one(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {"_id": 0, "chat_id": 1, "chat_ids": 1},
+    )
+    if not existing_doc:
+        return
+
+    # Preserve legacy single chat_id inside chat_ids[] when upgrading in place
+    seed_ids = _extract_chat_ids(existing_doc)
+    merged_ids = list(dict.fromkeys([*seed_ids, chat_id]))
+
+    db["documents"].update_one(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {
+            "$addToSet": {"chat_ids": {"$each": merged_ids}},
+            "$set": {"legacy_chat_migrated": True},
+        },
+    )
+    db["chunks"].update_many(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {"$addToSet": {"chat_ids": {"$each": merged_ids}}},
+    )
+    db["pdf_files.files"].update_many(
+        {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
+        {"$addToSet": {"metadata.chat_ids": {"$each": merged_ids}}},
+    )
+
+
+def _unlink_pdf_from_chat_docs(db: Database, user_id: str, chat_id: str, pdf_id: str) -> bool:
+    """Removes `chat_id` from a PDF's references. Permanently deletes the PDF ONLY if no chat uses it anymore."""
+    existing_doc = db["documents"].find_one(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {"_id": 0, "chat_id": 1, "chat_ids": 1},
+    )
+    if not existing_doc:
+        return False
+
+    remaining_chat_ids = [cid for cid in _extract_chat_ids(existing_doc) if cid != chat_id]
+    if not remaining_chat_ids:
+        _delete_gridfs_matching(
+            db,
+            {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
+        )
+        db["chunks"].delete_many({"user_id": user_id, "pdf_id": pdf_id})
+        db["documents"].delete_one({"user_id": user_id, "pdf_id": pdf_id})
+        return True
+
+    new_primary_chat = remaining_chat_ids[0]
+    db["documents"].update_one(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {
+            "$set": {
+                "chat_ids": remaining_chat_ids,
+                "chat_id": new_primary_chat,
+                "legacy_chat_migrated": True,
+            }
+        },
+    )
+    db["chunks"].update_many(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        {
+            "$pull": {"chat_ids": chat_id},
+            "$set": {"chat_id": new_primary_chat},
+        },
+    )
+    db["pdf_files.files"].update_many(
+        {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
+        {
+            "$pull": {"metadata.chat_ids": chat_id},
+            "$set": {"metadata.chat_id": new_primary_chat},
+        },
+    )
+    return False
 
 
 def create_chat(
@@ -815,17 +949,21 @@ def list_chats(user_id: str, limit: int = 50, search: str = "") -> list[dict[str
     if not chats:
         return []
 
-    chat_ids = [c["chat_id"] for c in chats]
+    all_pdf_ids = list({pid for c in chats for pid in (c.get("pdf_ids") or [])})
+    docs_map = _get_documents_map(user_id, all_pdf_ids)
     docs_by_chat: dict[str, dict[str, dict[str, Any]]] = {}
-    for doc in db["documents"].find(
-        {"user_id": user_id, "chat_id": {"$in": chat_ids}, "status": "ready"},
-        {"_id": 0},
-    ):
-        docs_by_chat.setdefault(doc["chat_id"], {})[doc["pdf_id"]] = _serialize_document(doc)
+    for c in chats:
+        cid = c["chat_id"]
+        chat_docs: dict[str, dict[str, Any]] = {}
+        for pid in c.get("pdf_ids") or []:
+            doc = docs_map.get(pid)
+            if doc and cid in doc.get("chat_ids", []):
+                chat_docs[pid] = doc
+        docs_by_chat[cid] = chat_docs
 
     message_stats: dict[str, dict[str, Any]] = {}
     pipeline = [
-        {"$match": {"user_id": user_id, "chat_id": {"$in": chat_ids}}},
+        {"$match": {"user_id": user_id, "chat_id": {"$in": [c["chat_id"] for c in chats]}}},
         {"$sort": {"created_at": DESCENDING}},
         {
             "$group": {
@@ -878,13 +1016,21 @@ def rename_chat(chat_id: str, user_id: str, title: str) -> dict[str, Any] | None
 def delete_chat(chat_id: str, user_id: str) -> bool:
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
-    existing = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1, "pdf_ids": 1})
+    existing = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 0, "pdf_ids": 1})
     if not existing:
         return False
-    # Delete all GridFS files, chunks, documents, and messages strictly belonging to this chat
-    delete_chat_pdf_files(user_id, chat_id)
-    db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id})
-    db["documents"].delete_many({"user_id": user_id, "chat_id": chat_id})
+
+    # Reference-counted cleanup: only delete PDFs/chunks/GridFS if no other chat uses them
+    related_ids = set(existing.get("pdf_ids") or [])
+    for doc in db["documents"].find(
+        {"user_id": user_id, **_chat_membership_clause(chat_id)},
+        {"_id": 0, "pdf_id": 1},
+    ):
+        related_ids.add(doc["pdf_id"])
+
+    for pid in related_ids:
+        _unlink_pdf_from_chat_docs(db, user_id, chat_id, pid)
+
     db["messages"].delete_many({"user_id": user_id, "chat_id": chat_id})
     result = db["chats"].delete_one({"chat_id": chat_id, "user_id": user_id})
     return result.deleted_count == 1
@@ -895,13 +1041,20 @@ def add_pdf_ids_to_chat(
     user_id: str,
     pdf_ids: list[str],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Attaches ONLY PDFs that were uploaded directly into this exact (user_id, chat_id)."""
+    """Attaches existing PDFs owned by `user_id` into `chat_id` by adding `chat_id` to `chat_ids[]` (no re-embedding)."""
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
-    valid_map = _get_documents_map(user_id, pdf_ids, chat_id=chat_id)
+    chat_exists = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1})
+    if not chat_exists:
+        return None, []
+
+    valid_map = _get_documents_map(user_id, pdf_ids)
     valid_ids = [pid for pid in dict.fromkeys(pdf_ids) if pid in valid_map]
     if not valid_ids:
         return get_chat(chat_id, user_id)
+
+    for pid in valid_ids:
+        _link_pdf_to_chat_docs(db, user_id, chat_id, pid)
 
     updated = db["chats"].find_one_and_update(
         {"chat_id": chat_id, "user_id": user_id},
@@ -925,25 +1078,23 @@ def delete_pdf_from_chat(
     chat_id: str,
     user_id: str,
     pdf_id: str,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
-    """Permanently deletes a PDF and its chunks from this exact (user_id, chat_id)."""
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool, bool]:
+    """Removes `chat_id` from a PDF. Deletes embeddings & GridFS file ONLY if no other chat uses it."""
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
     chat_exists = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1})
     if not chat_exists:
-        return None, [], False
+        return None, [], False, False
 
     doc_exists = db["documents"].find_one(
-        {"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id},
+        {"user_id": user_id, "pdf_id": pdf_id, **_chat_membership_clause(chat_id)},
         {"_id": 1},
     )
     if not doc_exists:
         chat, attached = get_chat(chat_id, user_id)
-        return chat, attached, False
+        return chat, attached, False, False
 
-    delete_pdf_file(user_id, chat_id, pdf_id)
-    db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
-    db["documents"].delete_one({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
+    deleted_permanently = _unlink_pdf_from_chat_docs(db, user_id, chat_id, pdf_id)
     updated = db["chats"].find_one_and_update(
         {"chat_id": chat_id, "user_id": user_id},
         {
@@ -954,12 +1105,12 @@ def delete_pdf_from_chat(
         return_document=True,
     )
     if not updated:
-        return None, [], True
+        return None, [], True, deleted_permanently
     all_ids = list(updated.get("pdf_ids") or [])
     docs_map = _get_documents_map(user_id, all_ids, chat_id=chat_id)
     attached = [docs_map[pid] for pid in all_ids if pid in docs_map]
     message_count = db["messages"].count_documents({"chat_id": chat_id, "user_id": user_id})
-    return _serialize_chat(updated, docs_map, {"message_count": message_count}), attached, True
+    return _serialize_chat(updated, docs_map, {"message_count": message_count}), attached, True, deleted_permanently
 
 
 def save_chat_message_pair(

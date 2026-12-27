@@ -11,6 +11,7 @@ from pymongo.errors import PyMongoError
 from src.config import MAX_PDFS_PER_USER, MAX_UPLOAD_SIZE_MB, MAX_USER_STORAGE_MB
 from src.utils.embedding import EmbeddingServiceError, create_embeddings
 from src.utils.mongo_db import (
+    add_pdf_ids_to_chat,
     create_chat,
     delete_gridfs_by_id,
     find_document_by_hash,
@@ -73,12 +74,14 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
     file_bytes = _read_upload_streaming(file, max_bytes)
     content_hash = hashlib.sha256(file_bytes).hexdigest()
 
-    # Check deduplication strictly INSIDE this chat (PDFs never share across chats)
+    # Check deduplication across this user's PDFs so existing embeddings are reused (no re-embedding!)
     try:
-        existing_doc = find_document_by_hash(user_id, content_hash, chat_id=chat_id)
+        existing_doc = find_document_by_hash(user_id, content_hash)
         if existing_doc:
+            # Link this chat_id into the existing PDF's chat_ids[] if the chat already exists
+            add_pdf_ids_to_chat(chat_id, user_id, [existing_doc["pdf_id"]])
             return {
-                "message": "This PDF is already uploaded in this chat.",
+                "message": "Reused existing PDF embeddings in this chat.",
                 "pdf_id": existing_doc["pdf_id"],
                 "document": existing_doc,
                 "deduplicated": True,

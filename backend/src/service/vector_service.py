@@ -111,6 +111,7 @@ def _search_with_atlas_vector_search(
                 "_id": 0,
                 "pdf_id": 1,
                 "chat_id": 1,
+                "chat_ids": 1,
                 "text": 1,
                 "page_number": 1,
                 "chunk_index": 1,
@@ -136,6 +137,7 @@ def _search_with_cosine_fallback(
     )
     if chat_id:
         query_filter["$or"] = [
+            {"chat_ids": chat_id},
             {"chat_id": chat_id},
             {"chat_id": {"$exists": False}},
         ]
@@ -147,6 +149,7 @@ def _search_with_cosine_fallback(
                 "_id": 0,
                 "pdf_id": 1,
                 "chat_id": 1,
+                "chat_ids": 1,
                 "text": 1,
                 "embedding": 1,
                 "page_number": 1,
@@ -167,6 +170,7 @@ def _search_with_cosine_fallback(
             {
                 "pdf_id": doc.get("pdf_id", ""),
                 "chat_id": doc.get("chat_id"),
+                "chat_ids": doc.get("chat_ids"),
                 "text": text,
                 "page_number": doc.get("page_number"),
                 "chunk_index": doc.get("chunk_index", 0),
@@ -215,12 +219,19 @@ def search_similar_chunks_across_pdfs(
             query_embedding, unique_ids, user_id, candidate_limit, chat_id=chat_id
         )
 
-    # Defense-in-depth: strictly enforce both pdf_id membership and chat_id ownership
+    # Defense-in-depth: strictly enforce both pdf_id membership and chat_ids membership
+    def _belongs_to_chat(item: dict[str, Any]) -> bool:
+        if not chat_id:
+            return True
+        cids = item.get("chat_ids")
+        if isinstance(cids, list) and chat_id in cids:
+            return True
+        return item.get("chat_id") in {None, chat_id}
+
     results = [
         item
         for item in results
-        if str(item.get("pdf_id") or "") in allowed_pdf_set
-        and (not chat_id or item.get("chat_id") in {None, chat_id})
+        if str(item.get("pdf_id") or "") in allowed_pdf_set and _belongs_to_chat(item)
     ]
 
     if min_score > 0:

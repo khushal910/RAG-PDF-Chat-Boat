@@ -1,14 +1,16 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
-from src.config import MAX_MESSAGE_LENGTH
+from src.config import MAX_MESSAGE_LENGTH, MAX_PDFS_PER_CHAT
 from src.controller.chat_controller import chat_controller
 from src.controller.chats_controller import (
+    attach_existing_pdfs_controller,
     create_chat_controller,
     delete_chat_controller,
     delete_pdf_from_chat_controller,
     get_chat_detail_controller,
     get_pdf_file_controller,
+    list_available_pdfs_controller,
     list_chats_controller,
     rename_chat_controller,
     upload_multiple_pdfs_new_chat_controller,
@@ -161,6 +163,36 @@ def upload_pdfs_to_chat_route(
     _: None = Depends(require_csrf_header),
 ):
     return upload_pdfs_to_chat_controller(chat_id, files, current_user)
+
+
+class AttachPdfsRequest(BaseModel):
+    pdf_ids: list[str] = Field(..., min_length=1, max_length=MAX_PDFS_PER_CHAT)
+
+
+@router.get("/chats/{chat_id}/available-pdfs")
+@limiter.limit("60/minute")
+def list_available_pdfs_route(
+    request: Request,
+    response: Response,
+    chat_id: str = Path(..., pattern=UUID_PATTERN),
+    q: str = Query(default="", max_length=120),
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+):
+    return list_available_pdfs_controller(chat_id, current_user, search=q, limit=limit)
+
+
+@router.post("/chats/{chat_id}/pdfs/attach")
+@limiter.limit("30/minute")
+def attach_existing_pdfs_route(
+    payload: AttachPdfsRequest,
+    request: Request,
+    response: Response,
+    chat_id: str = Path(..., pattern=UUID_PATTERN),
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(require_csrf_header),
+):
+    return attach_existing_pdfs_controller(chat_id, payload.pdf_ids, current_user)
 
 
 @router.get("/chats/{chat_id}/pdfs/{pdf_id}/file")
