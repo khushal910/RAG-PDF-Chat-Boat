@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { API_ENDPOINTS } from "../config/api.js";
+import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
+import { useAuth } from "../context/AuthContext.jsx";
 
 const WELCOME_MESSAGE = {
   role: "assistant",
   content:
     "Your PDF workspace is ready. Ask a question about the uploaded document to begin.",
+  sources: [],
 };
 
 const formatDate = (isoString) => {
@@ -18,6 +20,7 @@ const formatDate = (isoString) => {
 const Chat = () => {
   const { pdf_id } = useParams();
   const navigate = useNavigate();
+  const { user, logout, logoutAll } = useAuth();
   const hasPdfId = Boolean(pdf_id);
 
   const [input, setInput] = useState("");
@@ -26,15 +29,42 @@ const Chat = () => {
   const [documents, setDocuments] = useState([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isLoadingChat, setIsLoadingChat] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const [deletingId, setDeletingId] = useState("");
-  const [isSending, setIsSending] = useState(false);
+  const [sendingPdfId, setSendingPdfId] = useState("");
+  const [failedState, setFailedState] = useState({ pdfId: "", prompt: "" });
   const [error, setError] = useState("");
   const [documentMissing, setDocumentMissing] = useState(false);
+
+  const isSending = Boolean(pdf_id) && sendingPdfId === pdf_id;
+  const failedPrompt = failedState.pdfId === pdf_id ? failedState.prompt : "";
+
   const messagesEndRef = useRef(null);
+  const chatAbortRef = useRef(null);
+  const activePdfIdRef = useRef(pdf_id);
+
+  useEffect(() => {
+    activePdfIdRef.current = pdf_id;
+    // Cancel any in-flight chat request from the previous PDF to avoid cross-PDF state leaks
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+  }, [pdf_id]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isSending, error]);
+
+  useEffect(() => {
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape" && deleteTarget) {
+        setDeleteTarget(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [deleteTarget]);
 
   const refreshDocuments = useCallback(async () => {
     if (!API_ENDPOINTS.pdfs) {
@@ -42,7 +72,7 @@ const Chat = () => {
     }
 
     try {
-      const response = await fetch(API_ENDPOINTS.pdfs);
+      const response = await apiFetch(API_ENDPOINTS.pdfs);
       if (!response.ok) {
         return [];
       }
@@ -66,7 +96,7 @@ const Chat = () => {
     const loadDocuments = async () => {
       setIsLoadingHistory(true);
       try {
-        const response = await fetch(API_ENDPOINTS.pdfs);
+        const response = await apiFetch(API_ENDPOINTS.pdfs);
         if (!response.ok || cancelled) {
           return;
         }
@@ -95,17 +125,24 @@ const Chat = () => {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
 
     const loadConversation = async () => {
       setIsLoadingChat(true);
       setError("");
       setDocumentMissing(false);
       try {
-        const response = await fetch(API_ENDPOINTS.pdfDetail(pdf_id));
+        const response = await apiFetch(API_ENDPOINTS.pdfDetail(pdf_id), {
+          signal: controller.signal,
+        });
         const data = await response.json().catch(() => null);
 
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
+
+        if (response.status === 401) {
+          navigate("/login", { replace: true, state: { from: `/chat/${pdf_id}` } });
+          return;
+        }
 
         if (response.status === 404) {
           setCurrentDocument(null);
@@ -116,18 +153,18 @@ const Chat = () => {
         }
 
         if (!response.ok) {
-          throw new Error(data?.detail || "Could not load conversation history.");
+          throw new Error(parseApiError(data, "Could not load conversation history."));
         }
 
         setCurrentDocument(data?.document || null);
         const savedMessages = Array.isArray(data?.messages) ? data.messages : [];
         setMessages(savedMessages.length > 0 ? savedMessages : [WELCOME_MESSAGE]);
       } catch (requestError) {
-        if (!cancelled) {
+        if (requestError.name !== "AbortError") {
           setError(requestError.message || "Could not load conversation history.");
         }
       } finally {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setIsLoadingChat(false);
         }
       }
@@ -136,35 +173,28 @@ const Chat = () => {
     loadConversation();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [hasPdfId, pdf_id]);
+  }, [hasPdfId, pdf_id, navigate]);
 
-  const handleDeleteDocument = async (event, targetPdfId, filename) => {
-    event.stopPropagation();
+  const confirmDeleteDocument = async () => {
+    if (!deleteTarget || deletingId) return;
 
-    if (!API_ENDPOINTS.pdfDetail(targetPdfId) || deletingId) {
-      return;
-    }
-
-    const confirmed = window.confirm(`Delete "${filename}" and its chat history?`);
-    if (!confirmed) {
-      return;
-    }
-
+    const { pdf_id: targetPdfId } = deleteTarget;
     setDeletingId(targetPdfId);
     try {
-      const response = await fetch(API_ENDPOINTS.pdfDetail(targetPdfId), {
+      const response = await apiFetch(API_ENDPOINTS.pdfDetail(targetPdfId), {
         method: "DELETE",
       });
 
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        throw new Error(data?.detail || "Failed to delete PDF.");
+        throw new Error(parseApiError(data, "Failed to delete PDF."));
       }
 
       const remaining = documents.filter((doc) => doc.pdf_id !== targetPdfId);
       setDocuments(remaining);
+      setDeleteTarget(null);
 
       if (targetPdfId === pdf_id) {
         if (remaining.length > 0) {
@@ -175,19 +205,15 @@ const Chat = () => {
       }
     } catch (requestError) {
       setError(requestError.message || "Could not delete PDF.");
+      setDeleteTarget(null);
     } finally {
       setDeletingId("");
     }
   };
 
-  const handleSubmit = async (event) => {
-    event.preventDefault();
-
-    const message = input.trim();
-
-    if (!message || isSending || documentMissing) {
-      return;
-    }
+  const sendMessage = async (rawMessage, { appendUserMessage = true } = {}) => {
+    const message = rawMessage.trim();
+    if (!message || isSending || documentMissing) return;
 
     if (!hasPdfId) {
       setError("Missing PDF ID. Please upload a PDF first.");
@@ -200,59 +226,108 @@ const Chat = () => {
       return;
     }
 
+    const requestPdfId = pdf_id;
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
     setInput("");
     setError("");
-    setIsSending(true);
-    setMessages((currentMessages) => [
-      ...currentMessages,
-      { role: "user", content: message },
-    ]);
+    setFailedState({ pdfId: "", prompt: "" });
+    setSendingPdfId(requestPdfId);
+    if (appendUserMessage) {
+      setMessages((currentMessages) => [
+        ...currentMessages,
+        { role: "user", content: message, sources: [] },
+      ]);
+    }
 
     try {
-      const response = await fetch(chatApi, {
+      const response = await apiFetch(chatApi, {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          pdf_id,
+          pdf_id: requestPdfId,
           message,
         }),
       });
 
+      if (controller.signal.aborted || activePdfIdRef.current !== requestPdfId) {
+        return;
+      }
+
       const data = await response.json().catch(() => null);
 
-      if (!response.ok) {
-        const detail = Array.isArray(data?.detail)
-          ? data.detail.map((entry) => entry.msg).join(", ")
-          : data?.detail || data?.message || "Chat request failed";
+      if (response.status === 401) {
+        navigate("/login", { replace: true, state: { from: `/chat/${requestPdfId}` } });
+        return;
+      }
 
-        throw new Error(detail);
+      if (response.status === 404) {
+        setDocumentMissing(true);
+        refreshDocuments();
+        throw new Error(parseApiError(data, "This PDF was deleted. Please pick another document."));
+      }
+
+      if (!response.ok) {
+        throw new Error(parseApiError(data, "Chat request failed. Please try again."));
       }
 
       const assistantMessage = data?.message || data?.answer;
-
       if (!assistantMessage) {
-        throw new Error("Backend did not return a chat message");
+        throw new Error("Backend did not return a chat message.");
       }
 
-      setMessages((currentMessages) => [
-        ...currentMessages,
-        { role: "assistant", content: assistantMessage },
-      ]);
-      refreshDocuments();
-    } catch (requestError) {
-      setError(requestError.message);
       setMessages((currentMessages) => [
         ...currentMessages,
         {
           role: "assistant",
-          content: "I could not get an answer from the backend. Please try again.",
+          content: assistantMessage,
+          sources: Array.isArray(data?.sources) ? data.sources : [],
         },
       ]);
+      refreshDocuments();
+    } catch (requestError) {
+      if (requestError.name === "AbortError" || activePdfIdRef.current !== requestPdfId) {
+        return;
+      }
+      setError(requestError.message || "Could not get an answer from the backend.");
+      setFailedState({ pdfId: requestPdfId, prompt: message });
     } finally {
-      setIsSending(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
+      if (activePdfIdRef.current === requestPdfId) {
+        setSendingPdfId((current) => (current === requestPdfId ? "" : current));
+      }
     }
+  };
+
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    sendMessage(input, { appendUserMessage: true });
+  };
+
+  const handleInputKeyDown = (event) => {
+    if (event.nativeEvent.isComposing) {
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendMessage(input, { appendUserMessage: true });
+    }
+  };
+
+  const handleSignOut = async () => {
+    await logout();
+    navigate("/login", { replace: true });
+  };
+
+  const handleSignOutAll = async () => {
+    await logoutAll();
+    navigate("/login", { replace: true });
   };
 
   const statusText = isSending
@@ -321,13 +396,36 @@ const Chat = () => {
                   aria-label={`Delete ${doc.filename}`}
                   title="Delete PDF"
                   disabled={deletingId === doc.pdf_id}
-                  onClick={(event) => handleDeleteDocument(event, doc.pdf_id, doc.filename)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setDeleteTarget(doc);
+                  }}
                 >
                   {deletingId === doc.pdf_id ? "..." : "×"}
                 </button>
               </div>
             );
           })}
+        </div>
+
+        <div className="sidebar-account">
+          <div className="sidebar-account-info">
+            <strong title={user?.name}>{user?.name || "Account"}</strong>
+            <span title={user?.email}>{user?.email}</span>
+          </div>
+          <div className="sidebar-account-actions">
+            <button type="button" className="account-link-button" onClick={handleSignOut}>
+              Sign out
+            </button>
+            <button
+              type="button"
+              className="account-link-button danger"
+              onClick={handleSignOutAll}
+              title="Revoke all active 7-day sessions across devices"
+            >
+              Sign out all
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -347,10 +445,23 @@ const Chat = () => {
           <div className="messages" aria-label="Chat messages">
             {messages.map((chatMessage, index) => (
               <div
-                className={`message ${chatMessage.role}`}
+                className={`message-wrap ${chatMessage.role}`}
                 key={`${chatMessage.role}-${chatMessage.created_at || index}-${index}`}
               >
-                {chatMessage.content}
+                <div className={`message ${chatMessage.role}`}>
+                  {chatMessage.content}
+                </div>
+                {chatMessage.role === "assistant" &&
+                  Array.isArray(chatMessage.sources) &&
+                  chatMessage.sources.length > 0 && (
+                    <div className="source-chips" aria-label="Cited pages">
+                      {chatMessage.sources.map((src) => (
+                        <span className="source-chip" key={`p-${src.page}`}>
+                          p. {src.page}
+                        </span>
+                      ))}
+                    </div>
+                  )}
               </div>
             ))}
             {isSending && (
@@ -363,7 +474,21 @@ const Chat = () => {
                 Generating answer...
               </div>
             )}
-            {error && <p className="chat-error">{error}</p>}
+            {error && (
+              <div className="inline-error-row" role="alert">
+                <p className="chat-error">{error}</p>
+                {failedPrompt && !documentMissing && (
+                  <button
+                    type="button"
+                    className="retry-button"
+                    onClick={() => sendMessage(failedPrompt, { appendUserMessage: false })}
+                    disabled={isSending}
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
             <div ref={messagesEndRef} />
           </div>
 
@@ -371,8 +496,10 @@ const Chat = () => {
             <input
               type="text"
               value={input}
+              maxLength={2000}
               placeholder="Ask anything about your PDF..."
               onChange={(event) => setInput(event.target.value)}
+              onKeyDown={handleInputKeyDown}
               disabled={isSending || isLoadingChat || documentMissing}
             />
             <button
@@ -386,6 +513,41 @@ const Chat = () => {
           </form>
         </div>
       </section>
+
+      {deleteTarget && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-modal-title"
+          onClick={() => !deletingId && setDeleteTarget(null)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 id="delete-modal-title">Delete PDF?</h3>
+            <p className="lead modal-copy">
+              This will permanently remove <strong>{deleteTarget.filename}</strong>, its indexed chunks, and its chat history.
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button secondary small-button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={Boolean(deletingId)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button danger-button small-button"
+                onClick={confirmDeleteDocument}
+                disabled={Boolean(deletingId)}
+              >
+                {deletingId ? "Deleting..." : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 };
