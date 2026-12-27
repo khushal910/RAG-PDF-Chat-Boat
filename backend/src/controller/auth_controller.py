@@ -34,6 +34,7 @@ from src.utils.mongo_db import (
     revoke_session,
     rotate_session_refresh_token,
     update_user_password_hash,
+    update_user_profile,
 )
 from src.utils.security import (
     clear_auth_cookies,
@@ -287,6 +288,32 @@ def logout_all_controller(response: Response, current_user: dict) -> dict:
 
     clear_auth_cookies(response)
     return {"message": "Signed out from all devices.", "revoked_sessions": count}
+
+
+def update_profile_controller(current_user: dict, name: str) -> dict:
+    clean_name = " ".join((name or "").strip().split())
+    if len(clean_name) < 2 or len(clean_name) > 80:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Name must be between 2 and 80 characters.",
+        )
+
+    try:
+        updated_user = update_user_profile(current_user["user_id"], clean_name)
+    except PyMongoError as exc:
+        logger.error("Update profile DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable. Please try again.",
+        ) from exc
+
+    if not updated_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found.",
+        )
+
+    return {"user": updated_user, "message": "Profile updated successfully."}
 
 
 # ---------- Forgot Password (Email OTP via Brevo) ----------

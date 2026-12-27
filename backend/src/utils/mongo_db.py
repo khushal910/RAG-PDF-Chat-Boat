@@ -212,6 +212,18 @@ def update_user_password_hash(user_id: str, password_hash: str) -> None:
     )
 
 
+def update_user_profile(user_id: str, name: str) -> dict[str, Any] | None:
+    """Updates editable profile fields only. Email is intentionally immutable."""
+    db = get_db()
+    user = db["users"].find_one_and_update(
+        {"user_id": user_id},
+        {"$set": {"name": name, "updated_at": _utc_now()}},
+        projection={"_id": 0, "password_hash": 0},
+        return_document=True,
+    )
+    return _serialize_user(user) if user else None
+
+
 # ---------- Sessions (7-day persistent login) ----------
 
 def create_session(

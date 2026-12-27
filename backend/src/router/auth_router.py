@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from src.controller.auth_controller import (
     forgot_password_controller,
@@ -9,6 +9,7 @@ from src.controller.auth_controller import (
     refresh_controller,
     register_controller,
     reset_password_controller,
+    update_profile_controller,
     verify_reset_otp_controller,
 )
 from src.utils.auth_dep import get_current_user
@@ -45,6 +46,11 @@ class VerifyResetOtpRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     reset_token: str = Field(..., min_length=16, max_length=256)
     new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class UpdateProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=2, max_length=80)
 
 
 @auth_router.post("/register", status_code=201)
@@ -152,3 +158,15 @@ def me(
             "created_at": current_user.get("created_at"),
         }
     }
+
+
+@auth_router.patch("/me")
+@limiter.limit("30/minute")
+def update_me(
+    payload: UpdateProfileRequest,
+    request: Request,
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(require_csrf_header),
+):
+    return update_profile_controller(current_user, payload.name)
