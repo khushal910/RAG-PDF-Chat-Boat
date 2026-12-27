@@ -1,14 +1,14 @@
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
 
-const DOCS_CACHE_KEY = "rag_pdf_docs_cache_v1";
-const CHATS_CACHE_KEY = "rag_pdf_chats_cache_v1";
+const CHATS_LIST_CACHE_KEY = "rag_pdf_chats_list_v2";
+const CHAT_DETAILS_CACHE_KEY = "rag_pdf_chat_details_v2";
 const MAX_CACHED_CONVERSATIONS = 25;
-const DOCS_FRESH_MS = 20 * 1000;
+const LIST_FRESH_MS = 20 * 1000;
 const CHAT_FRESH_MS = 20 * 1000;
 
-let docsMemoryCache = null; // { documents: Array, cachedAt: number }
-let chatsMemoryCache = null; // Map<pdfId, { document, messages, cachedAt }>
-const inFlightConversations = new Map(); // Map<pdfId, Promise>
+let chatsListMemoryCache = null; // { chats: Array, cachedAt: number }
+let chatDetailsMemoryCache = null; // Map<chatId, { chat, documents, messages, cachedAt }>
+const inFlightChats = new Map(); // Map<chatId, Promise>
 
 const readSessionJson = (key) => {
   try {
@@ -27,122 +27,123 @@ const writeSessionJson = (key, value) => {
   }
 };
 
-const ensureDocsCacheLoaded = () => {
-  if (docsMemoryCache) return docsMemoryCache;
-  const stored = readSessionJson(DOCS_CACHE_KEY);
-  if (stored && Array.isArray(stored.documents) && typeof stored.cachedAt === "number") {
-    docsMemoryCache = stored;
+const ensureChatsListCacheLoaded = () => {
+  if (chatsListMemoryCache) return chatsListMemoryCache;
+  const stored = readSessionJson(CHATS_LIST_CACHE_KEY);
+  if (stored && Array.isArray(stored.chats) && typeof stored.cachedAt === "number") {
+    chatsListMemoryCache = stored;
   }
-  return docsMemoryCache;
+  return chatsListMemoryCache;
 };
 
-const ensureChatsCacheLoaded = () => {
-  if (chatsMemoryCache) return chatsMemoryCache;
-  chatsMemoryCache = new Map();
-  const stored = readSessionJson(CHATS_CACHE_KEY);
+const ensureChatDetailsCacheLoaded = () => {
+  if (chatDetailsMemoryCache) return chatDetailsMemoryCache;
+  chatDetailsMemoryCache = new Map();
+  const stored = readSessionJson(CHAT_DETAILS_CACHE_KEY);
   if (stored && typeof stored === "object") {
     const entries = Object.entries(stored)
       .filter(([, val]) => val && Array.isArray(val.messages))
       .sort((a, b) => (b[1].cachedAt || 0) - (a[1].cachedAt || 0))
       .slice(0, MAX_CACHED_CONVERSATIONS);
-    for (const [pdfId, value] of entries) {
-      chatsMemoryCache.set(pdfId, value);
+    for (const [chatId, value] of entries) {
+      chatDetailsMemoryCache.set(chatId, value);
     }
   }
-  return chatsMemoryCache;
+  return chatDetailsMemoryCache;
 };
 
-const persistChatsCache = () => {
-  if (!chatsMemoryCache) return;
-  const ordered = Array.from(chatsMemoryCache.entries())
+const persistChatDetailsCache = () => {
+  if (!chatDetailsMemoryCache) return;
+  const ordered = Array.from(chatDetailsMemoryCache.entries())
     .sort((a, b) => (b[1].cachedAt || 0) - (a[1].cachedAt || 0))
     .slice(0, MAX_CACHED_CONVERSATIONS);
 
-  chatsMemoryCache = new Map(ordered);
+  chatDetailsMemoryCache = new Map(ordered);
   const obj = {};
-  for (const [pdfId, value] of ordered) {
-    obj[pdfId] = value;
+  for (const [chatId, value] of ordered) {
+    obj[chatId] = value;
   }
-  writeSessionJson(CHATS_CACHE_KEY, obj);
+  writeSessionJson(CHAT_DETAILS_CACHE_KEY, obj);
 };
 
-export const getCachedDocuments = () => {
-  const cache = ensureDocsCacheLoaded();
-  return cache ? cache.documents : null;
+export const getCachedChatsList = () => {
+  const cache = ensureChatsListCacheLoaded();
+  return cache ? cache.chats : null;
 };
 
-export const isDocumentsCacheFresh = () => {
-  const cache = ensureDocsCacheLoaded();
+export const isChatsListCacheFresh = () => {
+  const cache = ensureChatsListCacheLoaded();
   if (!cache) return false;
-  return Date.now() - cache.cachedAt < DOCS_FRESH_MS;
+  return Date.now() - cache.cachedAt < LIST_FRESH_MS;
 };
 
-export const setCachedDocuments = (documents) => {
-  docsMemoryCache = {
-    documents: Array.isArray(documents) ? documents : [],
+export const setCachedChatsList = (chats) => {
+  chatsListMemoryCache = {
+    chats: Array.isArray(chats) ? chats : [],
     cachedAt: Date.now(),
   };
-  writeSessionJson(DOCS_CACHE_KEY, docsMemoryCache);
+  writeSessionJson(CHATS_LIST_CACHE_KEY, chatsListMemoryCache);
 };
 
-export const getCachedConversation = (pdfId) => {
-  if (!pdfId) return null;
-  const map = ensureChatsCacheLoaded();
-  return map.get(pdfId) || null;
+export const getCachedConversation = (chatId) => {
+  if (!chatId) return null;
+  const map = ensureChatDetailsCacheLoaded();
+  return map.get(chatId) || null;
 };
 
-export const isConversationCacheFresh = (pdfId) => {
-  const cached = getCachedConversation(pdfId);
+export const isConversationCacheFresh = (chatId) => {
+  const cached = getCachedConversation(chatId);
   if (!cached || typeof cached.cachedAt !== "number") return false;
   return Date.now() - cached.cachedAt < CHAT_FRESH_MS;
 };
 
-export const setCachedConversation = (pdfId, document, messages) => {
-  if (!pdfId) return;
-  const map = ensureChatsCacheLoaded();
-  map.set(pdfId, {
-    document: document || null,
+export const setCachedConversation = (chatId, chat, documents, messages) => {
+  if (!chatId) return;
+  const map = ensureChatDetailsCacheLoaded();
+  map.set(chatId, {
+    chat: chat || null,
+    documents: Array.isArray(documents) ? documents : [],
     messages: Array.isArray(messages) ? messages : [],
     cachedAt: Date.now(),
   });
-  persistChatsCache();
+  persistChatDetailsCache();
 };
 
-export const updateCachedConversationDocument = (pdfId, patch) => {
-  if (!pdfId || !patch) return;
-  const map = ensureChatsCacheLoaded();
-  const existing = map.get(pdfId);
+export const updateCachedConversationChat = (chatId, patch) => {
+  if (!chatId || !patch) return;
+  const map = ensureChatDetailsCacheLoaded();
+  const existing = map.get(chatId);
   if (!existing) return;
-  map.set(pdfId, {
+  map.set(chatId, {
     ...existing,
-    document: existing.document ? { ...existing.document, ...patch } : existing.document,
-    cachedAt: existing.cachedAt,
+    chat: existing.chat ? { ...existing.chat, ...patch } : existing.chat,
   });
-  persistChatsCache();
+  persistChatDetailsCache();
 };
 
-export const removeCachedConversation = (pdfId) => {
-  if (!pdfId) return;
-  const map = ensureChatsCacheLoaded();
-  if (map.delete(pdfId)) {
-    persistChatsCache();
+export const removeCachedConversation = (chatId) => {
+  if (!chatId) return;
+  const map = ensureChatDetailsCacheLoaded();
+  if (map.delete(chatId)) {
+    persistChatDetailsCache();
   }
 };
 
-export const fetchConversationCached = (pdfId, { force = false } = {}) => {
-  const url = pdfId ? API_ENDPOINTS.pdfDetail(pdfId) : "";
+export const fetchConversationCached = (chatId, { force = false } = {}) => {
+  const url = chatId ? API_ENDPOINTS.chatDetail(chatId) : "";
   if (!url) {
     return Promise.resolve({
       ok: false,
       status: 0,
-      document: null,
+      chat: null,
+      documents: [],
       messages: [],
       error: "API URL is not configured.",
     });
   }
 
-  if (!force && inFlightConversations.has(pdfId)) {
-    return inFlightConversations.get(pdfId);
+  if (!force && inFlightChats.has(chatId)) {
+    return inFlightChats.get(chatId);
   }
 
   const requestPromise = (async () => {
@@ -151,13 +152,14 @@ export const fetchConversationCached = (pdfId, { force = false } = {}) => {
       const data = await response.json().catch(() => null);
 
       if (response.status === 404) {
-        removeCachedConversation(pdfId);
+        removeCachedConversation(chatId);
         return {
           ok: false,
           status: 404,
-          document: null,
+          chat: null,
+          documents: [],
           messages: [],
-          error: "This PDF was not found. Upload a new PDF or pick one from History.",
+          error: "This chat was not found. Upload a new PDF or pick one from History.",
         };
       }
 
@@ -165,7 +167,8 @@ export const fetchConversationCached = (pdfId, { force = false } = {}) => {
         return {
           ok: false,
           status: 401,
-          document: null,
+          chat: null,
+          documents: [],
           messages: [],
           error: "Authentication required.",
         };
@@ -175,20 +178,23 @@ export const fetchConversationCached = (pdfId, { force = false } = {}) => {
         return {
           ok: false,
           status: response.status,
-          document: null,
+          chat: null,
+          documents: [],
           messages: [],
           error: parseApiError(data, "Could not load conversation history."),
         };
       }
 
-      const document = data?.document || null;
+      const chat = data?.chat || null;
+      const documents = Array.isArray(data?.documents) ? data.documents : [];
       const messages = Array.isArray(data?.messages) ? data.messages : [];
-      setCachedConversation(pdfId, document, messages);
+      setCachedConversation(chatId, chat, documents, messages);
 
       return {
         ok: true,
         status: 200,
-        document,
+        chat,
+        documents,
         messages,
         error: "",
       };
@@ -196,35 +202,39 @@ export const fetchConversationCached = (pdfId, { force = false } = {}) => {
       return {
         ok: false,
         status: 0,
-        document: null,
+        chat: null,
+        documents: [],
         messages: [],
         error: requestError.message || "Could not load conversation history.",
       };
     } finally {
-      inFlightConversations.delete(pdfId);
+      inFlightChats.delete(chatId);
     }
   })();
 
-  inFlightConversations.set(pdfId, requestPromise);
+  inFlightChats.set(chatId, requestPromise);
   return requestPromise;
 };
 
-export const preloadConversation = (pdfId) => {
-  if (!pdfId || isConversationCacheFresh(pdfId) || inFlightConversations.has(pdfId)) {
+export const preloadConversation = (chatId) => {
+  if (!chatId || isConversationCacheFresh(chatId) || inFlightChats.has(chatId)) {
     return;
   }
-  fetchConversationCached(pdfId).catch(() => {
+  fetchConversationCached(chatId).catch(() => {
     // Silent background preload
   });
 };
 
 export const clearAllChatCache = () => {
-  docsMemoryCache = null;
-  chatsMemoryCache = new Map();
-  inFlightConversations.clear();
+  chatsListMemoryCache = null;
+  chatDetailsMemoryCache = new Map();
+  inFlightChats.clear();
   try {
-    window.sessionStorage.removeItem(DOCS_CACHE_KEY);
-    window.sessionStorage.removeItem(CHATS_CACHE_KEY);
+    window.sessionStorage.removeItem(CHATS_LIST_CACHE_KEY);
+    window.sessionStorage.removeItem(CHAT_DETAILS_CACHE_KEY);
+    // Clean legacy v1 keys if present
+    window.sessionStorage.removeItem("rag_pdf_docs_cache_v1");
+    window.sessionStorage.removeItem("rag_pdf_chats_cache_v1");
   } catch {
     // Ignore storage errors
   }

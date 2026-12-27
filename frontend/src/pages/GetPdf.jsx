@@ -1,12 +1,27 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import HistorySidebar from "../components/HistorySidebar.jsx";
-import { API_ENDPOINTS, MAX_UPLOAD_SIZE_MB, apiFetch, parseApiError } from "../config/api.js";
-import useDocuments from "../hooks/useDocuments.js";
-import { setCachedConversation, setCachedDocuments } from "../utils/chatCache.js";
+import {
+  API_ENDPOINTS,
+  MAX_PDFS_PER_CHAT,
+  MAX_UPLOAD_SIZE_MB,
+  apiFetch,
+  parseApiError,
+} from "../config/api.js";
+import useChats from "../hooks/useChats.js";
+import { setCachedConversation } from "../utils/chatCache.js";
+
+const formatBytes = (bytes) => {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
 
 const GetPdf = () => {
-  const [pdfFile, setPdfFile] = useState(null);
+  const [pdfFiles, setPdfFiles] = useState([]);
+  const [chatTitle, setChatTitle] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState("");
@@ -16,15 +31,16 @@ const GetPdf = () => {
 
   const navigate = useNavigate();
   const {
-    documents,
+    chats,
     isLoadingHistory,
     historyError,
     renamingId,
     deletingId,
-    fetchDocuments,
-    renameDocument,
-    deleteDocument,
-  } = useDocuments();
+    fetchChats,
+    renameChat,
+    deleteChat,
+    upsertChatInList,
+  } = useChats();
 
   useEffect(() => {
     const handleKeyDown = (event) => {
@@ -37,40 +53,60 @@ const GetPdf = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [deleteTarget, deletingId, isMobileSidebarOpen]);
 
-  const validateAndSelectFile = (file) => {
+  const appendFiles = (incomingList) => {
     setError("");
-    if (!file) {
-      setPdfFile(null);
-      return;
+    const incoming = Array.from(incomingList || []);
+    if (!incoming.length) return;
+
+    const valid = [];
+    const problems = [];
+
+    for (const file of incoming) {
+      const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+      if (!isPdf) {
+        problems.push(`${file.name} is not a PDF.`);
+        continue;
+      }
+      if (file.size === 0) {
+        problems.push(`${file.name} is empty.`);
+        continue;
+      }
+      if (file.size > MAX_UPLOAD_SIZE_MB * 1024 * 1024) {
+        problems.push(`${file.name} exceeds ${MAX_UPLOAD_SIZE_MB} MB.`);
+        continue;
+      }
+      valid.push(file);
     }
 
-    const isPdf =
-      file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    setPdfFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}`));
+      const merged = [...prev];
+      for (const file of valid) {
+        const key = `${file.name}:${file.size}`;
+        if (seen.has(key)) continue;
+        if (merged.length >= MAX_PDFS_PER_CHAT) {
+          problems.push(`Maximum ${MAX_PDFS_PER_CHAT} PDFs per chat.`);
+          break;
+        }
+        seen.add(key);
+        merged.push(file);
+      }
+      return merged;
+    });
 
-    if (!isPdf) {
-      setError("Please select a valid PDF file.");
-      setPdfFile(null);
-      return;
+    if (problems.length > 0) {
+      setError(problems[0]);
     }
+  };
 
-    if (file.size === 0) {
-      setError("The selected PDF file is empty.");
-      setPdfFile(null);
-      return;
-    }
-
-    if (file.size > MAX_UPLOAD_SIZE_MB * 1024 * 1024) {
-      setError(`PDF exceeds the ${MAX_UPLOAD_SIZE_MB} MB upload limit.`);
-      setPdfFile(null);
-      return;
-    }
-
-    setPdfFile(file);
+  const removeFileAt = (index) => {
+    setPdfFiles((prev) => prev.filter((_, idx) => idx !== index));
   };
 
   const handleFileChange = (e) => {
     if (isUploading) return;
-    validateAndSelectFile(e.target.files?.[0]);
+    appendFiles(e.target.files);
+    e.target.value = "";
   };
 
   const handleDragOver = (e) => {
@@ -87,21 +123,19 @@ const GetPdf = () => {
     e.preventDefault();
     setIsDragging(false);
     if (isUploading) return;
-    const droppedFile = e.dataTransfer.files?.[0];
-    validateAndSelectFile(droppedFile);
+    appendFiles(e.dataTransfer.files);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-
     if (isUploading) return;
 
-    if (!pdfFile) {
-      setError("Please select a PDF file first.");
+    if (pdfFiles.length === 0) {
+      setError("Please select at least one PDF file.");
       return;
     }
 
-    if (!API_ENDPOINTS.upload) {
+    if (!API_ENDPOINTS.chatsUpload) {
       setError("API URL is not configured. Set VITE_API_BASE_URL in your environment.");
       return;
     }
@@ -111,9 +145,14 @@ const GetPdf = () => {
       setIsUploading(true);
 
       const formData = new FormData();
-      formData.append("file", pdfFile);
+      for (const file of pdfFiles) {
+        formData.append("files", file);
+      }
+      if (chatTitle.trim()) {
+        formData.append("title", chatTitle.trim());
+      }
 
-      const response = await apiFetch(API_ENDPOINTS.upload, {
+      const response = await apiFetch(API_ENDPOINTS.chatsUpload, {
         method: "POST",
         body: formData,
       });
@@ -125,20 +164,21 @@ const GetPdf = () => {
         return;
       }
 
-      if (!response.ok || !data?.pdf_id) {
+      if (!response.ok || !data?.chat_id) {
         setError(parseApiError(data, "Upload failed. Please try again."));
         return;
       }
 
-      if (data.document && !data.deduplicated) {
-        setCachedConversation(data.pdf_id, data.document, []);
-        setCachedDocuments([
-          data.document,
-          ...documents.filter((doc) => doc.pdf_id !== data.pdf_id),
-        ]);
+      if (data.chat && Array.isArray(data.documents)) {
+        // Seed conversation cache when newly created multi-PDF chat has 0 messages
+        const isReusedSingle = pdfFiles.length === 1 && data.results?.[0]?.deduplicated;
+        if (!isReusedSingle) {
+          setCachedConversation(data.chat_id, data.chat, data.documents, []);
+        }
+        upsertChatInList(data.chat);
       }
 
-      navigate(`/chat/${data.pdf_id}`);
+      navigate(`/chat/${data.chat_id}`);
     } catch (requestError) {
       console.error(requestError);
       setError("Could not reach the backend server. Please try again.");
@@ -147,11 +187,11 @@ const GetPdf = () => {
     }
   };
 
-  const confirmDeleteDocument = async () => {
+  const confirmDeleteChat = async () => {
     if (!deleteTarget || deletingId) return;
-    const result = await deleteDocument(deleteTarget.pdf_id);
+    const result = await deleteChat(deleteTarget.chat_id);
     if (!result.ok) {
-      setError(result.error || "Could not delete PDF.");
+      setError(result.error || "Could not delete chat.");
     }
     setDeleteTarget(null);
   };
@@ -159,7 +199,7 @@ const GetPdf = () => {
   return (
     <main className={`chat-shell ${isSidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <HistorySidebar
-        documents={documents}
+        chats={chats}
         isLoading={isLoadingHistory}
         error={historyError}
         deletingId={deletingId}
@@ -168,9 +208,9 @@ const GetPdf = () => {
         isCollapsed={isSidebarCollapsed}
         onCloseMobile={() => setIsMobileSidebarOpen(false)}
         onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
-        onRetry={() => fetchDocuments({ showLoading: true })}
-        onRequestDelete={(doc) => setDeleteTarget(doc)}
-        onRename={renameDocument}
+        onRetry={() => fetchChats({ showLoading: true })}
+        onRequestDelete={(chat) => setDeleteTarget(chat)}
+        onRename={renameChat}
       />
 
       <section className="chat-workspace upload-workspace">
@@ -207,16 +247,16 @@ const GetPdf = () => {
             )}
 
             <div className="chat-title-block">
-              <p className="eyebrow">Upload Document</p>
-              <h2>Add a new PDF to your workspace</h2>
+              <p className="eyebrow">New Multi-PDF Chat</p>
+              <h2>Upload one or more PDFs</h2>
             </div>
           </div>
 
-          {documents.length > 0 && (
+          {chats.length > 0 && (
             <button
               type="button"
               className="button ghost-button small-button"
-              onClick={() => navigate(`/chat/${documents[0].pdf_id}`)}
+              onClick={() => navigate(`/chat/${chats[0].chat_id}`)}
               disabled={isUploading}
             >
               Recent Chat
@@ -229,15 +269,18 @@ const GetPdf = () => {
             {isUploading && (
               <div className="loading-overlay" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
-                <strong>Uploading PDF</strong>
+                <strong>
+                  Uploading {pdfFiles.length} {pdfFiles.length === 1 ? "PDF" : "PDFs"}
+                </strong>
                 <span>Extracting text &amp; indexing securely...</span>
               </div>
             )}
 
             <p className="eyebrow">New Conversation</p>
-            <h2>Choose a PDF to start chatting.</h2>
+            <h2>Choose PDFs to start chatting.</h2>
             <p className="lead">
-              Max {MAX_UPLOAD_SIZE_MB} MB per file. Your documents and chat history stay private to your account.
+              Select up to {MAX_PDFS_PER_CHAT} PDFs (max {MAX_UPLOAD_SIZE_MB} MB each). You can also
+              add or remove PDFs anytime inside the chat.
             </p>
 
             <form className="upload-form" onSubmit={handleSubmit}>
@@ -248,27 +291,56 @@ const GetPdf = () => {
                 onDrop={handleDrop}
               >
                 <span>
-                  <strong>Drop in your PDF</strong>
+                  <strong>Drop in your PDFs</strong>
                   <br />
-                  or browse from your computer
+                  or browse to select one or multiple files
                 </span>
                 <input
                   className="file-input"
-                  name="file"
+                  name="files"
                   type="file"
                   accept=".pdf,application/pdf"
+                  multiple
                   onChange={handleFileChange}
                   disabled={isUploading}
                 />
               </label>
 
-              {pdfFile && (
-                <p className="selected-file" title={pdfFile.name}>
-                  <span>
-                    Selected ({(pdfFile.size / (1024 * 1024)).toFixed(2)} MB):
-                  </span>
-                  <strong>{pdfFile.name}</strong>
-                </p>
+              {pdfFiles.length > 0 && (
+                <div className="selected-files-list">
+                  {pdfFiles.map((file, index) => (
+                    <div className="selected-file-chip" key={`${file.name}-${file.size}-${index}`}>
+                      <span className="pdf-row-icon" aria-hidden="true">PDF</span>
+                      <div className="selected-file-copy">
+                        <strong title={file.name}>{file.name}</strong>
+                        <span>{formatBytes(file.size)}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="selected-file-remove"
+                        aria-label={`Remove ${file.name}`}
+                        disabled={isUploading}
+                        onClick={() => removeFileAt(index)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {pdfFiles.length > 1 && (
+                <label className="field-group">
+                  <span>Chat title (optional)</span>
+                  <input
+                    type="text"
+                    value={chatTitle}
+                    maxLength={160}
+                    placeholder="e.g. Resume vs Job Description"
+                    onChange={(e) => setChatTitle(e.target.value)}
+                    disabled={isUploading}
+                  />
+                </label>
               )}
 
               {error && (
@@ -280,7 +352,11 @@ const GetPdf = () => {
               <div className="action-row">
                 <button className="button" type="submit" disabled={isUploading}>
                   {isUploading && <span className="button-spinner" aria-hidden="true" />}
-                  {isUploading ? "Uploading..." : "Submit and Go to Chat"}
+                  {isUploading
+                    ? "Uploading..."
+                    : pdfFiles.length > 1
+                      ? `Start Chat with ${pdfFiles.length} PDFs`
+                      : "Submit and Go to Chat"}
                 </button>
                 <button
                   className="button secondary"
@@ -305,9 +381,10 @@ const GetPdf = () => {
           onClick={() => !deletingId && setDeleteTarget(null)}
         >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 id="delete-modal-title">Delete PDF?</h3>
+            <h3 id="delete-modal-title">Delete chat?</h3>
             <p className="lead modal-copy">
-              This will permanently remove <strong>{deleteTarget.filename}</strong>, its indexed chunks, and its chat history.
+              This will permanently remove <strong>{deleteTarget.title}</strong> and its saved
+              messages. Your PDFs stay in your library.
             </p>
             <div className="modal-actions">
               <button
@@ -321,10 +398,10 @@ const GetPdf = () => {
               <button
                 type="button"
                 className="button danger-button small-button"
-                onClick={confirmDeleteDocument}
+                onClick={confirmDeleteChat}
                 disabled={Boolean(deletingId)}
               >
-                {deletingId ? "Deleting..." : "Delete"}
+                {deletingId ? "Deleting..." : "Delete chat"}
               </button>
             </div>
           </div>

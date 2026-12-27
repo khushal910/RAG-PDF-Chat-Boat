@@ -75,8 +75,8 @@ const getInitials = (name, email) => {
 const BUCKET_ORDER = ["Today", "Yesterday", "Previous 7 days", "Older"];
 
 const HistorySidebar = ({
-  documents = [],
-  activePdfId = "",
+  chats = [],
+  activeChatId = "",
   isLoading = false,
   error = "",
   deletingId = "",
@@ -98,23 +98,23 @@ const HistorySidebar = ({
   const [renameError, setRenameError] = useState("");
   const hoverTimersRef = useRef(new Map());
 
-  const scheduleHoverPreload = (pdfId) => {
-    if (!pdfId || pdfId === activePdfId) return;
+  const scheduleHoverPreload = (chatId) => {
+    if (!chatId || chatId === activeChatId) return;
     const timers = hoverTimersRef.current;
-    if (timers.has(pdfId)) return;
+    if (timers.has(chatId)) return;
     const id = window.setTimeout(() => {
-      timers.delete(pdfId);
-      preloadConversation(pdfId);
+      timers.delete(chatId);
+      preloadConversation(chatId);
     }, 60);
-    timers.set(pdfId, id);
+    timers.set(chatId, id);
   };
 
-  const cancelHoverPreload = (pdfId) => {
+  const cancelHoverPreload = (chatId) => {
     const timers = hoverTimersRef.current;
-    const id = timers.get(pdfId);
+    const id = timers.get(chatId);
     if (id !== undefined) {
       window.clearTimeout(id);
-      timers.delete(pdfId);
+      timers.delete(chatId);
     }
   };
 
@@ -126,46 +126,49 @@ const HistorySidebar = ({
     };
   }, []);
 
-  const filteredDocuments = useMemo(() => {
+  const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return documents;
-    return documents.filter((doc) => {
-      const nameMatch = (doc.filename || "").toLowerCase().includes(q);
-      const previewMatch = (doc.last_message || "").toLowerCase().includes(q);
-      return nameMatch || previewMatch;
+    if (!q) return chats;
+    return chats.filter((chat) => {
+      const titleMatch = (chat.title || "").toLowerCase().includes(q);
+      const previewMatch = (chat.last_message || "").toLowerCase().includes(q);
+      const pdfMatch = Array.isArray(chat.pdf_names)
+        ? chat.pdf_names.some((name) => (name || "").toLowerCase().includes(q))
+        : false;
+      return titleMatch || previewMatch || pdfMatch;
     });
-  }, [documents, searchQuery]);
+  }, [chats, searchQuery]);
 
-  const groupedDocuments = useMemo(() => {
+  const groupedChats = useMemo(() => {
     const buckets = new Map();
     for (const label of BUCKET_ORDER) {
       buckets.set(label, []);
     }
-    for (const doc of filteredDocuments) {
-      const bucket = getDateBucket(doc.last_message_at || doc.updated_at || doc.created_at);
-      buckets.get(bucket).push(doc);
+    for (const chat of filteredChats) {
+      const bucket = getDateBucket(chat.last_message_at || chat.updated_at || chat.created_at);
+      buckets.get(bucket).push(chat);
     }
     return BUCKET_ORDER.map((label) => ({
       label,
       items: buckets.get(label),
     })).filter((group) => group.items.length > 0);
-  }, [filteredDocuments]);
+  }, [filteredChats]);
 
-  const handleSelectDocument = (pdfId) => {
+  const handleSelectChat = (chatId) => {
     if (editingId) return;
-    navigate(`/chat/${pdfId}`);
+    navigate(`/chat/${chatId}`);
     if (onCloseMobile) onCloseMobile();
   };
 
-  const handleNewPdf = () => {
+  const handleNewChat = () => {
     navigate("/get-pdf");
     if (onCloseMobile) onCloseMobile();
   };
 
-  const startRename = (doc, event) => {
+  const startRename = (chat, event) => {
     event.stopPropagation();
-    setEditingId(doc.pdf_id);
-    setEditingValue(doc.filename || "");
+    setEditingId(chat.chat_id);
+    setEditingValue(chat.title || "");
     setRenameError("");
   };
 
@@ -176,17 +179,17 @@ const HistorySidebar = ({
     setRenameError("");
   };
 
-  const submitRename = async (doc, event) => {
+  const submitRename = async (chat, event) => {
     if (event) {
       event.preventDefault();
       event.stopPropagation();
     }
     const cleanName = editingValue.trim();
     if (!cleanName) {
-      setRenameError("Name cannot be empty.");
+      setRenameError("Title cannot be empty.");
       return;
     }
-    if (cleanName === doc.filename) {
+    if (cleanName === chat.title) {
       cancelRename();
       return;
     }
@@ -194,11 +197,11 @@ const HistorySidebar = ({
       cancelRename();
       return;
     }
-    const result = await onRename(doc.pdf_id, cleanName);
+    const result = await onRename(chat.chat_id, cleanName);
     if (result?.ok) {
       cancelRename();
     } else {
-      setRenameError(result?.error || "Could not rename PDF.");
+      setRenameError(result?.error || "Could not rename chat.");
     }
   };
 
@@ -224,7 +227,7 @@ const HistorySidebar = ({
 
       <aside
         className={`history-sidebar ${isOpenMobile ? "mobile-open" : ""} ${isCollapsed ? "collapsed" : ""}`}
-        aria-label="Document and chat history"
+        aria-label="Chat history"
       >
         <div className="sidebar-brand-row">
           <button
@@ -236,7 +239,7 @@ const HistorySidebar = ({
             <span className="brand-mark small" aria-hidden="true">AI</span>
             <span className="sidebar-brand-text">
               <strong>RAG PDF Chat</strong>
-              <small>{documents.length} {documents.length === 1 ? "document" : "documents"}</small>
+              <small>{chats.length} {chats.length === 1 ? "chat" : "chats"}</small>
             </span>
           </button>
 
@@ -272,12 +275,12 @@ const HistorySidebar = ({
           </div>
         </div>
 
-        <button type="button" className="new-chat-cta" onClick={handleNewPdf}>
+        <button type="button" className="new-chat-cta" onClick={handleNewChat}>
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <line x1="12" y1="5" x2="12" y2="19" />
             <line x1="5" y1="12" x2="19" y2="12" />
           </svg>
-          Upload New PDF
+          New Chat / Upload PDFs
         </button>
 
         <div className="history-search-wrap">
@@ -290,8 +293,8 @@ const HistorySidebar = ({
             className="history-search-input"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="Search PDFs or chats..."
-            aria-label="Search PDF history"
+            placeholder="Search chats or PDFs..."
+            aria-label="Search chat history"
           />
           {searchQuery && (
             <button
@@ -306,7 +309,7 @@ const HistorySidebar = ({
         </div>
 
         <div className="history-list">
-          {isLoading && documents.length === 0 && (
+          {isLoading && chats.length === 0 && (
             <div className="history-skeletons" aria-label="Loading history">
               {[0, 1, 2, 3].map((row) => (
                 <div className="history-skeleton" key={row}>
@@ -320,7 +323,7 @@ const HistorySidebar = ({
             </div>
           )}
 
-          {!isLoading && error && documents.length === 0 && (
+          {!isLoading && error && chats.length === 0 && (
             <div className="history-error-card" role="alert">
               <p>{error}</p>
               {onRetry && (
@@ -331,7 +334,7 @@ const HistorySidebar = ({
             </div>
           )}
 
-          {!isLoading && !error && documents.length === 0 && (
+          {!isLoading && !error && chats.length === 0 && (
             <div className="history-empty-card">
               <div className="empty-icon-circle" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -339,40 +342,44 @@ const HistorySidebar = ({
                   <polyline points="14 2 14 8 20 8" />
                 </svg>
               </div>
-              <strong>No PDFs yet</strong>
-              <span>Upload a document to start your first conversation.</span>
+              <strong>No chats yet</strong>
+              <span>Upload one or more PDFs to start your first conversation.</span>
             </div>
           )}
 
-          {!isLoading && documents.length > 0 && filteredDocuments.length === 0 && (
+          {!isLoading && chats.length > 0 && filteredChats.length === 0 && (
             <div className="history-empty-card compact">
               <strong>No matches found</strong>
               <span>Try a different keyword or clear the search.</span>
             </div>
           )}
 
-          {groupedDocuments.map((group) => (
+          {groupedChats.map((group) => (
             <section className="history-group" key={group.label}>
               <h3 className="history-group-label">{group.label}</h3>
 
-              {group.items.map((doc) => {
-                const isActive = doc.pdf_id === activePdfId;
-                const isEditing = editingId === doc.pdf_id;
-                const isRenaming = renamingId === doc.pdf_id;
+              {group.items.map((chat) => {
+                const isActive = chat.chat_id === activeChatId;
+                const isEditing = editingId === chat.chat_id;
+                const isRenaming = renamingId === chat.chat_id;
                 const relDate = formatRelativeDate(
-                  doc.last_message_at || doc.updated_at || doc.created_at,
+                  chat.last_message_at || chat.updated_at || chat.created_at,
                 );
                 const metaParts = [];
-                if (doc.page_count) {
-                  metaParts.push(`${doc.page_count}p`);
+                const pdfCount = chat.pdf_count || 0;
+                if (pdfCount > 0) {
+                  metaParts.push(`${pdfCount} ${pdfCount === 1 ? "PDF" : "PDFs"}`);
                 }
-                const sizeText = formatBytes(doc.size_bytes);
-                if (sizeText) {
+                if (chat.page_count) {
+                  metaParts.push(`${chat.page_count}p`);
+                }
+                const sizeText = formatBytes(chat.size_bytes);
+                if (sizeText && pdfCount <= 1) {
                   metaParts.push(sizeText);
                 }
-                if (doc.message_count > 0) {
+                if (chat.message_count > 0) {
                   metaParts.push(
-                    `${doc.message_count} ${doc.message_count === 1 ? "msg" : "msgs"}`,
+                    `${chat.message_count} ${chat.message_count === 1 ? "msg" : "msgs"}`,
                   );
                 }
                 if (relDate) {
@@ -381,19 +388,19 @@ const HistorySidebar = ({
 
                 return (
                   <div
-                    key={doc.pdf_id}
+                    key={chat.chat_id}
                     role="button"
                     tabIndex={isEditing ? -1 : 0}
                     className={`history-item ${isActive ? "active" : ""} ${isEditing ? "editing" : ""}`}
-                    onMouseEnter={() => scheduleHoverPreload(doc.pdf_id)}
-                    onMouseLeave={() => cancelHoverPreload(doc.pdf_id)}
-                    onFocus={() => scheduleHoverPreload(doc.pdf_id)}
-                    onTouchStart={() => preloadConversation(doc.pdf_id)}
-                    onClick={() => handleSelectDocument(doc.pdf_id)}
+                    onMouseEnter={() => scheduleHoverPreload(chat.chat_id)}
+                    onMouseLeave={() => cancelHoverPreload(chat.chat_id)}
+                    onFocus={() => scheduleHoverPreload(chat.chat_id)}
+                    onTouchStart={() => preloadConversation(chat.chat_id)}
+                    onClick={() => handleSelectChat(chat.chat_id)}
                     onKeyDown={(event) => {
                       if (!isEditing && (event.key === "Enter" || event.key === " ")) {
                         event.preventDefault();
-                        handleSelectDocument(doc.pdf_id);
+                        handleSelectChat(chat.chat_id);
                       }
                     }}
                   >
@@ -409,7 +416,7 @@ const HistorySidebar = ({
                     {isEditing ? (
                       <form
                         className="history-rename-form"
-                        onSubmit={(event) => submitRename(doc, event)}
+                        onSubmit={(event) => submitRename(chat, event)}
                         onClick={(event) => event.stopPropagation()}
                       >
                         <input
@@ -427,7 +434,7 @@ const HistorySidebar = ({
                               cancelRename(event);
                             }
                           }}
-                          aria-label="Rename document"
+                          aria-label="Rename chat"
                         />
                         {renameError && <small className="rename-error">{renameError}</small>}
                         <div className="history-rename-actions">
@@ -442,17 +449,28 @@ const HistorySidebar = ({
                     ) : (
                       <>
                         <div className="history-item-copy">
-                          <strong title={doc.filename}>{doc.filename}</strong>
-                          {doc.last_message ? (
+                          <div className="history-title-row">
+                            <strong title={chat.title}>{chat.title}</strong>
+                            {pdfCount > 1 && (
+                              <span className="history-pdf-count-pill">{pdfCount}</span>
+                            )}
+                          </div>
+                          {chat.last_message ? (
                             <p
                               className="history-item-preview"
-                              title={stripMarkdown(doc.last_message)}
+                              title={stripMarkdown(chat.last_message)}
                             >
-                              {doc.last_message_role === "user" ? "You: " : ""}
-                              {stripMarkdown(doc.last_message)}
+                              {chat.last_message_role === "user" ? "You: " : ""}
+                              {stripMarkdown(chat.last_message)}
                             </p>
                           ) : (
-                            <p className="history-item-preview muted">No messages yet</p>
+                            <p className="history-item-preview muted">
+                              {pdfCount === 0
+                                ? "No PDFs attached"
+                                : pdfCount > 1
+                                  ? `${pdfCount} PDFs attached`
+                                  : "No messages yet"}
+                            </p>
                           )}
                           {metaParts.length > 0 && (
                             <span className="history-item-meta">{metaParts.join(" · ")}</span>
@@ -464,9 +482,9 @@ const HistorySidebar = ({
                             <button
                               type="button"
                               className="history-action-button"
-                              aria-label={`Rename ${doc.filename}`}
-                              title="Rename"
-                              onClick={(event) => startRename(doc, event)}
+                              aria-label={`Rename ${chat.title}`}
+                              title="Rename chat"
+                              onClick={(event) => startRename(chat, event)}
                             >
                               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M12 20h9" />
@@ -478,12 +496,12 @@ const HistorySidebar = ({
                             <button
                               type="button"
                               className="history-action-button delete"
-                              aria-label={`Delete ${doc.filename}`}
-                              title="Delete PDF"
-                              disabled={deletingId === doc.pdf_id}
+                              aria-label={`Delete ${chat.title}`}
+                              title="Delete chat"
+                              disabled={deletingId === chat.chat_id}
                               onClick={(event) => {
                                 event.stopPropagation();
-                                onRequestDelete(doc);
+                                onRequestDelete(chat);
                               }}
                             >
                               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

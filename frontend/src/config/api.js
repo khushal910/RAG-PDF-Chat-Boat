@@ -20,6 +20,18 @@ export const API_ENDPOINTS = {
   pdfDetail: (pdfId) => (apiBaseUrl ? `${apiBaseUrl}/api/pdfs/${encodeURIComponent(pdfId)}` : ""),
   pdfMessages: (pdfId) =>
     apiBaseUrl ? `${apiBaseUrl}/api/pdfs/${encodeURIComponent(pdfId)}/messages` : "",
+  chats: apiBaseUrl ? `${apiBaseUrl}/api/chats` : "",
+  chatsUpload: apiBaseUrl ? `${apiBaseUrl}/api/chats/upload` : "",
+  chatDetail: (chatId) =>
+    apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}` : "",
+  chatPdfs: (chatId) =>
+    apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs` : "",
+  chatPdfsAttach: (chatId) =>
+    apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/attach` : "",
+  chatPdfItem: (chatId, pdfId) =>
+    apiBaseUrl
+      ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/${encodeURIComponent(pdfId)}`
+      : "",
   auth: {
     register: apiBaseUrl ? `${apiBaseUrl}/api/auth/register` : "",
     login: apiBaseUrl ? `${apiBaseUrl}/api/auth/login` : "",
@@ -34,6 +46,7 @@ export const API_ENDPOINTS = {
 };
 
 export const MAX_UPLOAD_SIZE_MB = 15;
+export const MAX_PDFS_PER_CHAT = 10;
 export const isApiConfigured = Boolean(apiBaseUrl || (rawUploadApi && rawChatApi));
 
 const REFRESH_STORAGE_KEY = "rag_pdf_refresh_token";
