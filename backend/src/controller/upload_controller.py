@@ -1,76 +1,167 @@
+import hashlib
+import logging
+import re
 import uuid
 from pathlib import Path
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, UploadFile, status
+from pymongo.errors import PyMongoError
 
-from src.config import MAX_UPLOAD_SIZE_MB
+from src.config import MAX_PDFS_PER_USER, MAX_UPLOAD_SIZE_MB, MAX_USER_STORAGE_MB
 from src.utils.embedding import create_embeddings
-from src.utils.mongo_db import store_document_and_chunks
-from src.utils.pdf_reader import extract_text_from_pdf
-from src.utils.text_chunker import chunk_text
+from src.utils.mongo_db import (
+    find_document_by_hash,
+    get_user_storage_usage,
+    store_document_and_chunks,
+)
+from src.utils.pdf_reader import extract_pages_from_pdf, is_valid_pdf_header
+from src.utils.text_chunker import chunk_pages
+
+logger = logging.getLogger(__name__)
+_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_FILENAME_CLEAN_RE = re.compile(r"[\x00-\x1f\x7f<>:\"/\\|?*]+")
 
 
-def _is_pdf_upload(file: UploadFile) -> bool:
-    filename = (file.filename or "").lower()
-    content_type = (file.content_type or "").lower()
-    return filename.endswith(".pdf") or content_type == "application/pdf"
+def _sanitize_filename(raw_name: str | None) -> str:
+    base = Path(raw_name or "document.pdf").name
+    cleaned = _FILENAME_CLEAN_RE.sub("_", base).strip(" ._")
+    if not cleaned:
+        cleaned = "document.pdf"
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned = f"{cleaned}.pdf"
+    return cleaned[:200]
 
 
-async def upload_pdf_controller(file: UploadFile):
-    if not _is_pdf_upload(file):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+def _read_upload_streaming(file: UploadFile, max_bytes: int) -> bytes:
+    """Reads an UploadFile in bounded chunks so oversized uploads fail fast without OOM."""
+    chunks: list[bytes] = []
+    total = 0
 
-    file_bytes = await file.read()
-    max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
-    if len(file_bytes) > max_bytes:
+    while True:
+        chunk = file.file.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if total == 0 and not is_valid_pdf_header(chunk[:5]):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only valid PDF files are supported.",
+            )
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"PDF exceeds the {MAX_UPLOAD_SIZE_MB} MB upload limit.",
+            )
+        chunks.append(chunk)
+
+    if total == 0:
         raise HTTPException(
-            status_code=413,
-            detail=f"PDF exceeds the {MAX_UPLOAD_SIZE_MB} MB upload limit.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded file is empty.",
         )
 
-    try:
-        text, page_count = extract_text_from_pdf(file_bytes)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return b"".join(chunks)
 
-    if not text.strip():
+
+def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
+    user_id = current_user["user_id"]
+    max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    file_bytes = _read_upload_streaming(file, max_bytes)
+    content_hash = hashlib.sha256(file_bytes).hexdigest()
+
+    # Check deduplication before quotas or Mistral API calls
+    try:
+        existing_doc = find_document_by_hash(user_id, content_hash)
+        if existing_doc:
+            return {
+                "message": "This PDF is already uploaded in your workspace.",
+                "pdf_id": existing_doc["pdf_id"],
+                "document": existing_doc,
+                "deduplicated": True,
+            }
+
+        doc_count, total_bytes = get_user_storage_usage(user_id)
+        if doc_count >= MAX_PDFS_PER_USER:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"You have reached the maximum of {MAX_PDFS_PER_USER} PDFs. Delete an old PDF to upload a new one.",
+            )
+        if total_bytes + len(file_bytes) > MAX_USER_STORAGE_MB * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Storage quota ({MAX_USER_STORAGE_MB} MB) exceeded. Delete unused PDFs first.",
+            )
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        logger.error("Upload pre-check DB error: %s", exc)
         raise HTTPException(
-            status_code=400,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable. Please try again.",
+        ) from exc
+
+    try:
+        pages, page_count = extract_pages_from_pdf(file_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not pages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="No selectable text found in this PDF. Scanned image-only PDFs are not supported yet.",
         )
 
-    chunks = chunk_text(text)
-    if not chunks:
-        raise HTTPException(status_code=400, detail="Could not extract text chunks from the PDF.")
+    try:
+        chunk_records = chunk_pages(pages)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not chunk_records:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not extract text chunks from this PDF.",
+        )
 
     try:
-        embeddings = create_embeddings(chunks)
+        embeddings = create_embeddings([record["text"] for record in chunk_records])
     except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        logger.error("Embedding config error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="AI embedding service is misconfigured.",
+        ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Embedding generation failed: {exc}") from exc
+        logger.error("Embedding generation error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to process document embeddings. Please try again.",
+        ) from exc
 
     pdf_id = str(uuid.uuid4())
-    safe_filename = Path(file.filename or "document.pdf").name or "document.pdf"
+    safe_filename = _sanitize_filename(file.filename)
 
     try:
         document = store_document_and_chunks(
+            user_id=user_id,
             pdf_id=pdf_id,
             filename=safe_filename,
             size_bytes=len(file_bytes),
             page_count=page_count,
-            chunks=chunks,
+            content_hash=content_hash,
+            chunk_records=chunk_records,
             embeddings=embeddings,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Database error while storing PDF: {exc}") from exc
+    except PyMongoError as exc:
+        logger.error("Upload DB store error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database error while saving PDF. Please try again.",
+        ) from exc
 
     return {
         "message": "PDF processed and stored successfully.",
         "pdf_id": pdf_id,
         "document": document,
+        "deduplicated": False,
     }

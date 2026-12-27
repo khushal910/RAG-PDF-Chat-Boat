@@ -1,6 +1,7 @@
-from fastapi import APIRouter, File, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field
 
+from src.config import MAX_MESSAGE_LENGTH
 from src.controller.chat_controller import chat_controller
 from src.controller.document_controller import (
     delete_pdf_controller,
@@ -8,35 +9,73 @@ from src.controller.document_controller import (
     list_pdfs_controller,
 )
 from src.controller.upload_controller import upload_pdf_controller
+from src.utils.auth_dep import get_current_user
+from src.utils.rate_limit import limiter
+from src.utils.security import require_csrf_header
+
+UUID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 
 router = APIRouter()
 
 
 @router.post("/upload")
-async def get_pdf(file: UploadFile = File(...)):
-    return await upload_pdf_controller(file)
+@limiter.limit("10/hour")
+def get_pdf(
+    request: Request,
+    response: Response,
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(require_csrf_header),
+):
+    return upload_pdf_controller(file, current_user)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    pdf_id: str
+    message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    pdf_id: str = Field(..., pattern=UUID_PATTERN)
 
 
 @router.post("/chat")
-async def chat_with_pdf(request: ChatRequest):
-    return await chat_controller(request)
+@limiter.limit("25/minute")
+def chat_with_pdf(
+    payload: ChatRequest,
+    request: Request,
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(require_csrf_header),
+):
+    return chat_controller(payload.pdf_id, payload.message, current_user)
 
 
 @router.get("/pdfs")
-async def list_pdfs():
-    return await list_pdfs_controller()
+@limiter.limit("60/minute")
+def list_pdfs(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+):
+    return list_pdfs_controller(current_user, limit=limit)
 
 
 @router.get("/pdfs/{pdf_id}")
-async def get_pdf_detail(pdf_id: str):
-    return await get_pdf_detail_controller(pdf_id)
+@limiter.limit("60/minute")
+def get_pdf_detail(
+    request: Request,
+    response: Response,
+    pdf_id: str = Path(..., pattern=UUID_PATTERN),
+    current_user: dict = Depends(get_current_user),
+):
+    return get_pdf_detail_controller(pdf_id, current_user)
 
 
 @router.delete("/pdfs/{pdf_id}")
-async def delete_pdf(pdf_id: str):
-    return await delete_pdf_controller(pdf_id)
+@limiter.limit("30/minute")
+def delete_pdf(
+    request: Request,
+    response: Response,
+    pdf_id: str = Path(..., pattern=UUID_PATTERN),
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(require_csrf_header),
+):
+    return delete_pdf_controller(pdf_id, current_user)
