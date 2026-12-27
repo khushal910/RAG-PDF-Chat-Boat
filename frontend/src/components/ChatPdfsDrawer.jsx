@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   API_ENDPOINTS,
   MAX_PDFS_PER_CHAT,
@@ -29,10 +29,29 @@ const ChatPdfsDrawer = ({
   const [uploadResults, setUploadResults] = useState([]);
   const [error, setError] = useState("");
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [availableDocs, setAvailableDocs] = useState([]);
+  const [isLoadingAvailable, setIsLoadingAvailable] = useState(false);
+  const [availableError, setAvailableError] = useState("");
+  const [refreshTick, setRefreshTick] = useState(0);
+
   const containerRef = useRef(null);
   const fileInputRef = useRef(null);
 
   const remainingSlots = Math.max(0, MAX_PDFS_PER_CHAT - attachedDocuments.length);
+  const attachedIdSet = useMemo(
+    () => new Set(attachedDocuments.map((doc) => doc.pdf_id)),
+    [attachedDocuments],
+  );
+
+  const filteredAvailableDocs = useMemo(() => {
+    const term = searchQuery.trim().toLowerCase();
+    return availableDocs.filter((doc) => {
+      if (attachedIdSet.has(doc.pdf_id)) return false;
+      if (!term) return true;
+      return (doc.filename || "").toLowerCase().includes(term);
+    });
+  }, [availableDocs, attachedIdSet, searchQuery]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -55,6 +74,43 @@ const ChatPdfsDrawer = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !chatId || !API_ENDPOINTS.chatAvailablePdfs(chatId)) {
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setIsLoadingAvailable(true);
+      setAvailableError("");
+      try {
+        const response = await apiFetch(
+          API_ENDPOINTS.chatAvailablePdfs(chatId, searchQuery),
+          { signal: controller.signal },
+        );
+        const data = await response.json().catch(() => null);
+        if (controller.signal.aborted) return;
+        if (!response.ok) {
+          setAvailableError(parseApiError(data, "Could not load your uploaded PDFs."));
+          return;
+        }
+        setAvailableDocs(Array.isArray(data?.documents) ? data.documents : []);
+      } catch (err) {
+        if (err.name === "AbortError") return;
+        setAvailableError("Could not reach the server to search PDFs.");
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsLoadingAvailable(false);
+        }
+      }
+    }, searchQuery ? 200 : 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, chatId, searchQuery, refreshTick]);
 
   const handleFilesSelected = async (event) => {
     const selected = Array.from(event.target.files || []);
@@ -117,13 +173,46 @@ const ChatPdfsDrawer = ({
       const anyOk = finalStatuses.some(
         (item) => item.status === "uploaded" || item.status === "duplicate",
       );
-      if (!anyOk && finalStatuses.length > 0) {
+      if (anyOk) {
+        setRefreshTick((tick) => tick + 1);
+      } else if (finalStatuses.length > 0) {
         setError(finalStatuses[0].error || "No PDFs could be uploaded.");
       }
     } catch {
       setError("Could not reach the server. Please try again.");
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleAttachExistingPdf = async (doc) => {
+    if (!chatId || busyPdfId || isUploading) return;
+    if (remainingSlots <= 0) {
+      setError(`This chat already has the maximum of ${MAX_PDFS_PER_CHAT} PDFs.`);
+      return;
+    }
+
+    setError("");
+    setBusyPdfId(doc.pdf_id);
+    try {
+      const response = await apiFetch(API_ENDPOINTS.chatPdfsAttach(chatId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pdf_ids: [doc.pdf_id] }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        setError(parseApiError(data, "Could not add PDF to this chat."));
+        return;
+      }
+      setAvailableDocs((prev) => prev.filter((item) => item.pdf_id !== doc.pdf_id));
+      if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
+        onUpdated(data.chat, data.documents);
+      }
+    } catch {
+      setError("Could not reach the server.");
+    } finally {
+      setBusyPdfId("");
     }
   };
 
@@ -137,12 +226,13 @@ const ChatPdfsDrawer = ({
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
-        setError(parseApiError(data, "Could not delete PDF from chat."));
+        setError(parseApiError(data, "Could not remove PDF from chat."));
         return;
       }
       if (onUpdated && data?.chat && Array.isArray(data?.documents)) {
         onUpdated(data.chat, data.documents);
       }
+      setRefreshTick((tick) => tick + 1);
     } catch {
       setError("Could not reach the server.");
     } finally {
@@ -186,7 +276,7 @@ const ChatPdfsDrawer = ({
           <div className="pdfs-drawer-header">
             <div>
               <strong>Chat PDFs ({attachedDocuments.length}/{MAX_PDFS_PER_CHAT})</strong>
-              <span>Private to this chat only</span>
+              <span>Private to your account · linked per chat</span>
             </div>
             <input
               ref={fileInputRef}
@@ -232,7 +322,7 @@ const ChatPdfsDrawer = ({
                     {item.status === "uploaded"
                       ? "Indexed"
                       : item.status === "duplicate"
-                        ? "Already in chat"
+                        ? "Reused (no re-embed)"
                         : item.status === "uploading"
                           ? "Indexing..."
                           : item.status === "queued"
@@ -245,11 +335,11 @@ const ChatPdfsDrawer = ({
           )}
 
           <div className="pdfs-drawer-section">
-            <h4 className="pdfs-section-label">Uploaded to this chat</h4>
+            <h4 className="pdfs-section-label">In this chat</h4>
             {attachedDocuments.length === 0 ? (
               <p className="pdfs-empty-note">
-                No PDFs in this chat yet. Click <strong>+ Upload PDFs</strong> to add documents
-                exclusively to this conversation.
+                No PDFs in this chat yet. Click <strong>+ Upload PDFs</strong> or add one from your
+                other chats below.
               </p>
             ) : (
               <div className="pdfs-list">
@@ -260,6 +350,8 @@ const ChatPdfsDrawer = ({
                   }
                   const size = formatBytes(doc.size_bytes);
                   if (size) meta.push(size);
+                  const sharedCount = Number(doc.shared_chat_count || 1);
+                  const isShared = sharedCount > 1;
                   const isBusy = busyPdfId === doc.pdf_id;
 
                   return (
@@ -286,7 +378,12 @@ const ChatPdfsDrawer = ({
                       <span className="pdf-row-icon" aria-hidden="true">PDF</span>
                       <div className="pdf-row-copy">
                         <strong title={doc.filename}>{doc.filename}</strong>
-                        {meta.length > 0 && <span>{meta.join(" · ")}</span>}
+                        <span>
+                          {meta.join(" · ")}
+                          {isShared && (
+                            <em className="pdf-shared-pill">{sharedCount} chats</em>
+                          )}
+                        </span>
                       </div>
                       <button
                         type="button"
@@ -310,9 +407,103 @@ const ChatPdfsDrawer = ({
                           event.stopPropagation();
                           handleDeletePdf(doc.pdf_id);
                         }}
-                        title="Permanently delete this PDF from this chat"
+                        title={
+                          isShared
+                            ? "Remove from this chat (kept in other chats using it)"
+                            : "Permanently delete this PDF"
+                        }
                       >
-                        {isBusy ? "..." : "Delete"}
+                        {isBusy ? "..." : isShared ? "Remove" : "Delete"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="pdfs-drawer-section library">
+            <h4 className="pdfs-section-label">Add from other chats (no re-embed)</h4>
+            <div className="pdfs-search-wrap">
+              <svg
+                className="pdfs-search-icon"
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                type="search"
+                className="pdfs-search-input"
+                placeholder="Search your uploaded PDFs..."
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                aria-label="Search uploaded PDFs from other chats"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="pdfs-search-clear"
+                  aria-label="Clear PDF search"
+                  onClick={() => setSearchQuery("")}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
+            {availableError ? (
+              <p className="pdfs-drawer-error" role="alert">
+                {availableError}
+              </p>
+            ) : isLoadingAvailable && filteredAvailableDocs.length === 0 ? (
+              <p className="pdfs-empty-note">Searching your PDFs...</p>
+            ) : filteredAvailableDocs.length === 0 ? (
+              <p className="pdfs-empty-note">
+                {searchQuery.trim()
+                  ? "No matching PDFs found in your other chats."
+                  : "No other uploaded PDFs available to link."}
+              </p>
+            ) : (
+              <div className="pdfs-list pdfs-available-list">
+                {filteredAvailableDocs.map((doc) => {
+                  const meta = [];
+                  if (doc.page_count) {
+                    meta.push(`${doc.page_count} ${doc.page_count === 1 ? "page" : "pages"}`);
+                  }
+                  const size = formatBytes(doc.size_bytes);
+                  if (size) meta.push(size);
+                  const sharedCount = Number(doc.shared_chat_count || 1);
+                  const isBusy = busyPdfId === doc.pdf_id;
+
+                  return (
+                    <div className="pdf-row" key={doc.pdf_id}>
+                      <span className="pdf-row-icon muted" aria-hidden="true">PDF</span>
+                      <div className="pdf-row-copy">
+                        <strong title={doc.filename}>{doc.filename}</strong>
+                        <span>
+                          {meta.join(" · ")}
+                          {sharedCount > 1 && (
+                            <em className="pdf-shared-pill">{sharedCount} chats</em>
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="pdf-row-action add"
+                        disabled={Boolean(busyPdfId) || isUploading || remainingSlots <= 0}
+                        onClick={() => handleAttachExistingPdf(doc)}
+                        title="Add to this chat instantly without re-embedding"
+                      >
+                        {isBusy ? "..." : "+ Add"}
                       </button>
                     </div>
                   );

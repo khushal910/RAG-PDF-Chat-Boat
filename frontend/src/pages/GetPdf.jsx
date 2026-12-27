@@ -379,8 +379,9 @@ const GetPdf = () => {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 id="delete-modal-title">Delete chat?</h3>
             <p className="lead modal-copy">
-              This will permanently remove <strong>{deleteTarget.title}</strong>, its uploaded
-              PDFs, and its saved messages.
+              This will permanently remove <strong>{deleteTarget.title}</strong> and its saved
+              messages. Any PDF used only in this chat will be deleted; shared PDFs will stay
+              available in your other chats.
             </p>
             <div className="modal-actions">
               <button

@@ -26,6 +26,14 @@ export const API_ENDPOINTS = {
     apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}` : "",
   chatPdfs: (chatId) =>
     apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs` : "",
+  chatAvailablePdfs: (chatId, query = "") => {
+    if (!apiBaseUrl) return "";
+    const base = `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/available-pdfs`;
+    const trimmed = (query || "").trim();
+    return trimmed ? `${base}?q=${encodeURIComponent(trimmed)}` : base;
+  },
+  chatPdfsAttach: (chatId) =>
+    apiBaseUrl ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/attach` : "",
   chatPdfItem: (chatId, pdfId) =>
     apiBaseUrl
       ? `${apiBaseUrl}/api/chats/${encodeURIComponent(chatId)}/pdfs/${encodeURIComponent(pdfId)}`
