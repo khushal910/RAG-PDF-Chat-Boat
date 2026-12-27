@@ -31,42 +31,99 @@ export const API_ENDPOINTS = {
 export const MAX_UPLOAD_SIZE_MB = 15;
 export const isApiConfigured = Boolean(apiBaseUrl || (rawUploadApi && rawChatApi));
 
+const REFRESH_STORAGE_KEY = "rag_pdf_refresh_token";
+
+// Keep short-lived access token in memory; persist rotating 7-day refresh token as fallback
+// for browsers that block cross-site HttpOnly cookies between Vercel and Render.
+let accessTokenMemory = null;
 let authExpiredHandler = null;
 let refreshPromise = null;
+
+export const getAccessToken = () => accessTokenMemory;
+
+export const getRefreshToken = () => {
+  try {
+    return window.localStorage.getItem(REFRESH_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+};
+
+export const setAuthTokens = (accessToken, refreshToken) => {
+  if (typeof accessToken === "string" && accessToken.trim()) {
+    accessTokenMemory = accessToken.trim();
+  }
+  if (typeof refreshToken === "string" && refreshToken.trim()) {
+    try {
+      window.localStorage.setItem(REFRESH_STORAGE_KEY, refreshToken.trim());
+    } catch {
+      // Storage may be unavailable in restricted browsing modes
+    }
+  }
+};
+
+export const clearAuthTokens = () => {
+  accessTokenMemory = null;
+  try {
+    window.localStorage.removeItem(REFRESH_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors on clear
+  }
+};
 
 export const setAuthExpiredHandler = (handler) => {
   authExpiredHandler = handler;
 };
 
-const withCsrfHeader = (method, headers) => {
+const buildRequestHeaders = (method, headers) => {
   const nextHeaders = new Headers(headers || {});
   const upperMethod = (method || "GET").toUpperCase();
   if (upperMethod !== "GET" && upperMethod !== "HEAD" && upperMethod !== "OPTIONS") {
     nextHeaders.set("X-Requested-With", "fetch");
+  }
+  if (accessTokenMemory && !nextHeaders.has("Authorization")) {
+    nextHeaders.set("Authorization", `Bearer ${accessTokenMemory}`);
   }
   return nextHeaders;
 };
 
 export const refreshSession = async () => {
   if (!API_ENDPOINTS.auth.refresh) {
-    return null;
+    return { user: null, unauthorized: false };
   }
 
   // Single-flight refresh prevents concurrent 401s from racing on rotating refresh tokens
   if (!refreshPromise) {
-    refreshPromise = fetch(API_ENDPOINTS.auth.refresh, {
+    const storedRefreshToken = getRefreshToken();
+    const headers = new Headers({ "X-Requested-With": "fetch" });
+    const fetchOptions = {
       method: "POST",
       credentials: "include",
-      headers: withCsrfHeader("POST"),
-    })
+      headers,
+    };
+
+    if (storedRefreshToken) {
+      headers.set("Content-Type", "application/json");
+      fetchOptions.body = JSON.stringify({ refresh_token: storedRefreshToken });
+    }
+
+    refreshPromise = fetch(API_ENDPOINTS.auth.refresh, fetchOptions)
       .then(async (response) => {
+        if (response.status === 401) {
+          clearAuthTokens();
+          return { user: null, unauthorized: true };
+        }
         if (!response.ok) {
-          return null;
+          return { user: null, unauthorized: false };
         }
         const data = await response.json().catch(() => null);
-        return data?.user || null;
+        if (!data?.user) {
+          return { user: null, unauthorized: false };
+        }
+        setAuthTokens(data.access_token, data.refresh_token);
+        return { user: data.user, unauthorized: false };
       })
-      .catch(() => null)
+      .catch(() => ({ user: null, unauthorized: false }))
       .finally(() => {
         refreshPromise = null;
       });
@@ -77,20 +134,24 @@ export const refreshSession = async () => {
 
 export const apiFetch = async (url, options = {}) => {
   const { skipAuthRefresh = false, method = "GET", headers, ...rest } = options;
-  const requestOptions = {
+
+  let response = await fetch(url, {
     ...rest,
     method,
     credentials: "include",
-    headers: withCsrfHeader(method, headers),
-  };
-
-  let response = await fetch(url, requestOptions);
+    headers: buildRequestHeaders(method, headers),
+  });
 
   if (response.status === 401 && !skipAuthRefresh) {
-    const refreshedUser = await refreshSession();
+    const { user: refreshedUser, unauthorized } = await refreshSession();
     if (refreshedUser) {
-      response = await fetch(url, requestOptions);
-    } else if (authExpiredHandler) {
+      response = await fetch(url, {
+        ...rest,
+        method,
+        credentials: "include",
+        headers: buildRequestHeaders(method, headers),
+      });
+    } else if (unauthorized && authExpiredHandler) {
       authExpiredHandler();
     }
   }

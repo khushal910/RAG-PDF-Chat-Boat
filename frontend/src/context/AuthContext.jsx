@@ -2,9 +2,13 @@ import { createContext, useCallback, useContext, useEffect, useState } from "rea
 import {
   API_ENDPOINTS,
   apiFetch,
+  clearAuthTokens,
+  getAccessToken,
+  getRefreshToken,
   parseApiError,
   refreshSession,
   setAuthExpiredHandler,
+  setAuthTokens,
 } from "../config/api.js";
 
 const AuthContext = createContext(null);
@@ -14,6 +18,7 @@ export const AuthProvider = ({ children }) => {
   const [isCheckingAuth, setIsCheckingAuth] = useState(() => Boolean(API_ENDPOINTS.auth.me));
 
   const clearUser = useCallback(() => {
+    clearAuthTokens();
     setUser(null);
   }, []);
 
@@ -31,8 +36,16 @@ export const AuthProvider = ({ children }) => {
 
     const verifySession = async () => {
       try {
-        const response = await fetch(API_ENDPOINTS.auth.me, {
-          credentials: "include",
+        // On a fresh tab, access token is not in memory yet. If we have a stored 7-day refresh
+        // token, refresh immediately in one round trip (also handles browsers blocking 3P cookies).
+        if (!getAccessToken() && getRefreshToken()) {
+          const { user: refreshedUser } = await refreshSession();
+          if (!cancelled) setUser(refreshedUser);
+          return;
+        }
+
+        const response = await apiFetch(API_ENDPOINTS.auth.me, {
+          skipAuthRefresh: true,
         });
 
         if (response.ok) {
@@ -42,8 +55,8 @@ export const AuthProvider = ({ children }) => {
         }
 
         if (response.status === 401) {
-          // Access cookie expired (15 min) — try rotating 7-day refresh cookie
-          const refreshedUser = await refreshSession();
+          // Access cookie expired (15 min) — try rotating 7-day refresh cookie or fallback token
+          const { user: refreshedUser } = await refreshSession();
           if (!cancelled) setUser(refreshedUser);
           return;
         }
@@ -78,6 +91,7 @@ export const AuthProvider = ({ children }) => {
     if (!response.ok || !data?.user) {
       throw new Error(parseApiError(data, "Invalid email or password."));
     }
+    setAuthTokens(data.access_token, data.refresh_token);
     setUser(data.user);
     return data.user;
   }, []);
@@ -96,21 +110,29 @@ export const AuthProvider = ({ children }) => {
     if (!response.ok || !data?.user) {
       throw new Error(parseApiError(data, "Could not create account."));
     }
+    setAuthTokens(data.access_token, data.refresh_token);
     setUser(data.user);
     return data.user;
   }, []);
 
   const logout = useCallback(async () => {
+    const storedRefreshToken = getRefreshToken();
     try {
       if (API_ENDPOINTS.auth.logout) {
-        await apiFetch(API_ENDPOINTS.auth.logout, {
+        const options = {
           method: "POST",
           skipAuthRefresh: true,
-        });
+        };
+        if (storedRefreshToken) {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = JSON.stringify({ refresh_token: storedRefreshToken });
+        }
+        await apiFetch(API_ENDPOINTS.auth.logout, options);
       }
     } catch (error) {
       console.error("Logout request failed:", error);
     } finally {
+      clearAuthTokens();
       setUser(null);
     }
   }, []);
@@ -125,6 +147,7 @@ export const AuthProvider = ({ children }) => {
     } catch (error) {
       console.error("Logout-all request failed:", error);
     } finally {
+      clearAuthTokens();
       setUser(null);
     }
   }, []);
