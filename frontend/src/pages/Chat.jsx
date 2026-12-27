@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import HistorySidebar from "../components/HistorySidebar.jsx";
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
-import { useAuth } from "../context/AuthContext.jsx";
+import useDocuments from "../hooks/useDocuments.js";
 
 const WELCOME_MESSAGE = {
   role: "assistant",
@@ -10,27 +11,53 @@ const WELCOME_MESSAGE = {
   sources: [],
 };
 
-const formatDate = (isoString) => {
+const STARTER_PROMPTS = [
+  "Summarize the main points of this document.",
+  "List the key takeaways and conclusions.",
+  "Extract important dates, numbers, or action items.",
+];
+
+const formatBytes = (bytes) => {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const formatMessageTime = (isoString) => {
   if (!isoString) return "";
   const date = new Date(isoString);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 };
 
 const Chat = () => {
   const { pdf_id } = useParams();
   const navigate = useNavigate();
-  const { user, logout, logoutAll } = useAuth();
   const hasPdfId = Boolean(pdf_id);
+
+  const {
+    documents,
+    isLoadingHistory,
+    historyError,
+    renamingId,
+    deletingId,
+    fetchDocuments,
+    renameDocument,
+    deleteDocument,
+    clearDocumentPreview,
+  } = useDocuments();
 
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([WELCOME_MESSAGE]);
   const [currentDocument, setCurrentDocument] = useState(null);
-  const [documents, setDocuments] = useState([]);
-  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isLoadingChat, setIsLoadingChat] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
-  const [deletingId, setDeletingId] = useState("");
+  const [showClearModal, setShowClearModal] = useState(false);
+  const [isClearingChat, setIsClearingChat] = useState(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sendingPdfId, setSendingPdfId] = useState("");
   const [failedState, setFailedState] = useState({ pdfId: "", prompt: "" });
   const [error, setError] = useState("");
@@ -38,6 +65,7 @@ const Chat = () => {
 
   const isSending = Boolean(pdf_id) && sendingPdfId === pdf_id;
   const failedPrompt = failedState.pdfId === pdf_id ? failedState.prompt : "";
+  const hasUserMessages = messages.some((msg) => msg.role === "user");
 
   const messagesEndRef = useRef(null);
   const chatAbortRef = useRef(null);
@@ -58,67 +86,15 @@ const Chat = () => {
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape" && deleteTarget) {
-        setDeleteTarget(null);
+      if (event.key === "Escape") {
+        if (deleteTarget && !deletingId) setDeleteTarget(null);
+        if (showClearModal && !isClearingChat) setShowClearModal(false);
+        if (isMobileSidebarOpen) setIsMobileSidebarOpen(false);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [deleteTarget]);
-
-  const refreshDocuments = useCallback(async () => {
-    if (!API_ENDPOINTS.pdfs) {
-      return [];
-    }
-
-    try {
-      const response = await apiFetch(API_ENDPOINTS.pdfs);
-      if (!response.ok) {
-        return [];
-      }
-      const data = await response.json().catch(() => null);
-      const list = Array.isArray(data?.documents) ? data.documents : [];
-      setDocuments(list);
-      return list;
-    } catch (requestError) {
-      console.error("Failed to load PDF history:", requestError);
-      return [];
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!API_ENDPOINTS.pdfs) {
-      return;
-    }
-
-    let cancelled = false;
-
-    const loadDocuments = async () => {
-      setIsLoadingHistory(true);
-      try {
-        const response = await apiFetch(API_ENDPOINTS.pdfs);
-        if (!response.ok || cancelled) {
-          return;
-        }
-        const data = await response.json().catch(() => null);
-        if (!cancelled) {
-          setDocuments(Array.isArray(data?.documents) ? data.documents : []);
-        }
-      } catch (requestError) {
-        console.error("Failed to load PDF history:", requestError);
-      } finally {
-        if (!cancelled) {
-          setIsLoadingHistory(false);
-        }
-      }
-    };
-
-    loadDocuments();
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }, [deleteTarget, deletingId, showClearModal, isClearingChat, isMobileSidebarOpen]);
 
   useEffect(() => {
     if (!hasPdfId || !API_ENDPOINTS.pdfDetail(pdf_id)) {
@@ -177,37 +153,63 @@ const Chat = () => {
     };
   }, [hasPdfId, pdf_id, navigate]);
 
+  const handleRename = async (targetPdfId, newFilename) => {
+    const result = await renameDocument(targetPdfId, newFilename);
+    if (result.ok && targetPdfId === pdf_id && result.document) {
+      setCurrentDocument((prev) =>
+        prev ? { ...prev, filename: result.document.filename } : result.document,
+      );
+    }
+    return result;
+  };
+
   const confirmDeleteDocument = async () => {
     if (!deleteTarget || deletingId) return;
 
     const { pdf_id: targetPdfId } = deleteTarget;
-    setDeletingId(targetPdfId);
+    const result = await deleteDocument(targetPdfId);
+
+    if (!result.ok) {
+      setError(result.error || "Could not delete PDF.");
+      setDeleteTarget(null);
+      return;
+    }
+
+    setDeleteTarget(null);
+    if (targetPdfId === pdf_id) {
+      if (result.remaining.length > 0) {
+        navigate(`/chat/${result.remaining[0].pdf_id}`);
+      } else {
+        navigate("/get-pdf");
+      }
+    }
+  };
+
+  const confirmClearChat = async () => {
+    if (!hasPdfId || isClearingChat) return;
+
+    setIsClearingChat(true);
     try {
-      const response = await apiFetch(API_ENDPOINTS.pdfDetail(targetPdfId), {
+      const response = await apiFetch(API_ENDPOINTS.pdfMessages(pdf_id), {
         method: "DELETE",
       });
 
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        throw new Error(parseApiError(data, "Failed to delete PDF."));
+        throw new Error(parseApiError(data, "Could not clear chat history."));
       }
 
-      const remaining = documents.filter((doc) => doc.pdf_id !== targetPdfId);
-      setDocuments(remaining);
-      setDeleteTarget(null);
-
-      if (targetPdfId === pdf_id) {
-        if (remaining.length > 0) {
-          navigate(`/chat/${remaining[0].pdf_id}`);
-        } else {
-          navigate("/get-pdf");
-        }
-      }
+      setMessages([WELCOME_MESSAGE]);
+      setError("");
+      setFailedState({ pdfId: "", prompt: "" });
+      setCurrentDocument((prev) => (prev ? { ...prev, message_count: 0 } : prev));
+      clearDocumentPreview(pdf_id);
+      setShowClearModal(false);
     } catch (requestError) {
-      setError(requestError.message || "Could not delete PDF.");
-      setDeleteTarget(null);
+      setError(requestError.message || "Could not clear chat history.");
+      setShowClearModal(false);
     } finally {
-      setDeletingId("");
+      setIsClearingChat(false);
     }
   };
 
@@ -216,7 +218,7 @@ const Chat = () => {
     if (!message || isSending || documentMissing) return;
 
     if (!hasPdfId) {
-      setError("Missing PDF ID. Please upload a PDF first.");
+      setError("Select a PDF from History or upload a new one first.");
       return;
     }
 
@@ -237,7 +239,7 @@ const Chat = () => {
     if (appendUserMessage) {
       setMessages((currentMessages) => [
         ...currentMessages,
-        { role: "user", content: message, sources: [] },
+        { role: "user", content: message, sources: [], created_at: new Date().toISOString() },
       ]);
     }
 
@@ -267,7 +269,7 @@ const Chat = () => {
 
       if (response.status === 404) {
         setDocumentMissing(true);
-        refreshDocuments();
+        fetchDocuments();
         throw new Error(parseApiError(data, "This PDF was deleted. Please pick another document."));
       }
 
@@ -286,9 +288,13 @@ const Chat = () => {
           role: "assistant",
           content: assistantMessage,
           sources: Array.isArray(data?.sources) ? data.sources : [],
+          created_at: new Date().toISOString(),
         },
       ]);
-      refreshDocuments();
+      setCurrentDocument((prev) =>
+        prev ? { ...prev, message_count: (prev.message_count || 0) + 2 } : prev,
+      );
+      fetchDocuments();
     } catch (requestError) {
       if (requestError.name === "AbortError" || activePdfIdRef.current !== requestPdfId) {
         return;
@@ -320,198 +326,268 @@ const Chat = () => {
     }
   };
 
-  const handleSignOut = async () => {
-    await logout();
-    navigate("/login", { replace: true });
-  };
+  const statusText = !hasPdfId
+    ? "History"
+    : isSending
+      ? "Thinking"
+      : isLoadingChat
+        ? "Loading"
+        : documentMissing
+          ? "Missing"
+          : "Ready";
 
-  const handleSignOutAll = async () => {
-    await logoutAll();
-    navigate("/login", { replace: true });
-  };
+  const statusVariant = !hasPdfId
+    ? "neutral"
+    : isSending
+      ? "thinking"
+      : isLoadingChat
+        ? "neutral"
+        : documentMissing
+          ? "error"
+          : "ready";
 
-  const statusText = isSending
-    ? "Thinking"
-    : isLoadingChat
-      ? "Loading"
-      : documentMissing
-        ? "Missing"
-        : "Ready";
+  const headerMetaParts = [];
+  if (hasPdfId && currentDocument) {
+    if (currentDocument.page_count) {
+      headerMetaParts.push(
+        `${currentDocument.page_count} ${currentDocument.page_count === 1 ? "page" : "pages"}`,
+      );
+    }
+    const sizeText = formatBytes(currentDocument.size_bytes);
+    if (sizeText) headerMetaParts.push(sizeText);
+    if (currentDocument.message_count > 0) {
+      headerMetaParts.push(
+        `${currentDocument.message_count} ${currentDocument.message_count === 1 ? "message" : "messages"}`,
+      );
+    }
+  }
 
   return (
-    <main className="chat-shell">
-      <aside className="history-sidebar" aria-label="Chat history">
-        <div className="history-header">
-          <strong>History</strong>
-          <button
-            type="button"
-            className="new-pdf-button"
-            onClick={() => navigate("/get-pdf")}
-          >
-            + New PDF
-          </button>
-        </div>
-
-        <div className="history-list">
-          {isLoadingHistory && documents.length === 0 && (
-            <p className="history-empty">Loading documents...</p>
-          )}
-
-          {!isLoadingHistory && documents.length === 0 && (
-            <p className="history-empty">No uploaded PDFs yet.</p>
-          )}
-
-          {documents.map((doc) => {
-            const isActive = doc.pdf_id === pdf_id;
-            const metaParts = [];
-            if (doc.page_count) {
-              metaParts.push(`${doc.page_count} ${doc.page_count === 1 ? "page" : "pages"}`);
-            }
-            const formattedDate = formatDate(doc.updated_at || doc.created_at);
-            if (formattedDate) {
-              metaParts.push(formattedDate);
-            }
-
-            return (
-              <div
-                key={doc.pdf_id}
-                role="button"
-                tabIndex={0}
-                className={`history-item ${isActive ? "active" : ""}`}
-                onClick={() => navigate(`/chat/${doc.pdf_id}`)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    navigate(`/chat/${doc.pdf_id}`);
-                  }
-                }}
-              >
-                <div className="history-item-copy">
-                  <strong title={doc.filename}>{doc.filename}</strong>
-                  {metaParts.length > 0 && <span>{metaParts.join(" · ")}</span>}
-                </div>
-                <button
-                  type="button"
-                  className="history-delete-button"
-                  aria-label={`Delete ${doc.filename}`}
-                  title="Delete PDF"
-                  disabled={deletingId === doc.pdf_id}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    setDeleteTarget(doc);
-                  }}
-                >
-                  {deletingId === doc.pdf_id ? "..." : "×"}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="sidebar-account">
-          <div className="sidebar-account-info">
-            <strong title={user?.name}>{user?.name || "Account"}</strong>
-            <span title={user?.email}>{user?.email}</span>
-          </div>
-          <div className="sidebar-account-actions">
-            <button type="button" className="account-link-button" onClick={handleSignOut}>
-              Sign out
-            </button>
-            <button
-              type="button"
-              className="account-link-button danger"
-              onClick={handleSignOutAll}
-              title="Revoke all active 7-day sessions across devices"
-            >
-              Sign out all
-            </button>
-          </div>
-        </div>
-      </aside>
+    <main className={`chat-shell ${isSidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      <HistorySidebar
+        documents={documents}
+        activePdfId={pdf_id || ""}
+        isLoading={isLoadingHistory}
+        error={historyError}
+        deletingId={deletingId}
+        renamingId={renamingId}
+        isOpenMobile={isMobileSidebarOpen}
+        isCollapsed={isSidebarCollapsed}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
+        onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
+        onRetry={() => fetchDocuments({ showLoading: true })}
+        onRequestDelete={(doc) => setDeleteTarget(doc)}
+        onRename={handleRename}
+      />
 
       <section className="chat-workspace">
         <header className="chat-page-header">
-          <div className="chat-title-block">
-            <p className="eyebrow">PDF Chat</p>
-            <h2 title={currentDocument?.filename || "Document conversation"}>
-              {currentDocument?.filename || "Document conversation"}
-            </h2>
-            {!hasPdfId && <p className="chat-error">Upload a PDF before sending a message.</p>}
+          <div className="chat-header-left">
+            <button
+              type="button"
+              className="icon-button mobile-only"
+              onClick={() => setIsMobileSidebarOpen(true)}
+              aria-label="Open history"
+              title="Open history"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
+            </button>
+
+            {isSidebarCollapsed && (
+              <button
+                type="button"
+                className="icon-button desktop-only"
+                onClick={() => setIsSidebarCollapsed(false)}
+                aria-label="Expand history sidebar"
+                title="Show history"
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="9" y1="3" x2="9" y2="21" />
+                  <polyline points="13 9 16 12 13 15" />
+                </svg>
+              </button>
+            )}
+
+            <div className="chat-title-block">
+              <p className="eyebrow">{hasPdfId ? "PDF Chat" : "Workspace History"}</p>
+              <h2 title={hasPdfId ? currentDocument?.filename || "Loading document..." : "Your documents"}>
+                {hasPdfId
+                  ? currentDocument?.filename || (isLoadingChat ? "Loading document..." : "Document conversation")
+                  : "Pick a conversation"}
+              </h2>
+              {headerMetaParts.length > 0 && (
+                <p className="chat-meta-line">{headerMetaParts.join(" · ")}</p>
+              )}
+            </div>
           </div>
-          <span className="status-pill">{statusText}</span>
+
+          <div className="chat-header-actions">
+            {hasPdfId && hasUserMessages && !documentMissing && (
+              <button
+                type="button"
+                className="button ghost-button small-button"
+                onClick={() => setShowClearModal(true)}
+                disabled={isSending || isClearingChat}
+                title="Clear messages while keeping this PDF indexed"
+              >
+                Clear chat
+              </button>
+            )}
+            <span className={`status-pill ${statusVariant}`}>{statusText}</span>
+          </div>
         </header>
 
-        <div className="chat-panel">
-          <div className="messages" aria-label="Chat messages">
-            {messages.map((chatMessage, index) => (
-              <div
-                className={`message-wrap ${chatMessage.role}`}
-                key={`${chatMessage.role}-${chatMessage.created_at || index}-${index}`}
-              >
-                <div className={`message ${chatMessage.role}`}>
-                  {chatMessage.content}
-                </div>
-                {chatMessage.role === "assistant" &&
-                  Array.isArray(chatMessage.sources) &&
-                  chatMessage.sources.length > 0 && (
-                    <div className="source-chips" aria-label="Cited pages">
-                      {chatMessage.sources.map((src) => (
-                        <span className="source-chip" key={`p-${src.page}`}>
-                          p. {src.page}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+        {!hasPdfId ? (
+          <div className="workspace-empty-state">
+            <div className="workspace-empty-card">
+              <div className="empty-icon-circle large" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
               </div>
-            ))}
-            {isSending && (
-              <div className="message assistant loading-message" role="status" aria-live="polite">
-                <span className="typing-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                Generating answer...
-              </div>
-            )}
-            {error && (
-              <div className="inline-error-row" role="alert">
-                <p className="chat-error">{error}</p>
-                {failedPrompt && !documentMissing && (
+              <h3>{documents.length > 0 ? "Continue a conversation" : "Start your first PDF chat"}</h3>
+              <p className="lead">
+                {documents.length > 0
+                  ? "Select a previously uploaded PDF from the History sidebar, or upload a new document to start asking questions."
+                  : "Upload a PDF to index it securely, ask direct questions, and keep every chat saved in your history."}
+              </p>
+
+              <div className="action-row centered">
+                <button type="button" className="button" onClick={() => navigate("/get-pdf")}>
+                  Upload New PDF
+                </button>
+                {documents.length > 0 && (
                   <button
                     type="button"
-                    className="retry-button"
-                    onClick={() => sendMessage(failedPrompt, { appendUserMessage: false })}
-                    disabled={isSending}
+                    className="button secondary"
+                    onClick={() => navigate(`/chat/${documents[0].pdf_id}`)}
                   >
-                    Retry
+                    Open Latest Chat
                   </button>
                 )}
               </div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
 
-          <form className="composer" onSubmit={handleSubmit}>
-            <input
-              type="text"
-              value={input}
-              maxLength={2000}
-              placeholder="Ask anything about your PDF..."
-              onChange={(event) => setInput(event.target.value)}
-              onKeyDown={handleInputKeyDown}
-              disabled={isSending || isLoadingChat || documentMissing}
-            />
-            <button
-              className="button"
-              type="submit"
-              disabled={isSending || isLoadingChat || documentMissing || !input.trim()}
-            >
-              {isSending && <span className="button-spinner" aria-hidden="true" />}
-              {isSending ? "Generating..." : "Send"}
-            </button>
-          </form>
-        </div>
+              {documents.length > 0 && (
+                <div className="recent-grid">
+                  {documents.slice(0, 4).map((doc) => (
+                    <button
+                      type="button"
+                      key={doc.pdf_id}
+                      className="recent-card"
+                      onClick={() => navigate(`/chat/${doc.pdf_id}`)}
+                    >
+                      <strong title={doc.filename}>{doc.filename}</strong>
+                      <span>
+                        {doc.last_message
+                          ? doc.last_message
+                          : `${doc.page_count || 0} pages · Ready to chat`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="chat-panel">
+            <div className="messages" aria-label="Chat messages">
+              {messages.map((chatMessage, index) => {
+                const timestamp = formatMessageTime(chatMessage.created_at);
+                return (
+                  <div
+                    className={`message-wrap ${chatMessage.role}`}
+                    key={`${chatMessage.role}-${chatMessage.created_at || index}-${index}`}
+                  >
+                    <div className={`message ${chatMessage.role}`}>
+                      {chatMessage.content}
+                    </div>
+                    <div className="message-footer">
+                      {chatMessage.role === "assistant" &&
+                        Array.isArray(chatMessage.sources) &&
+                        chatMessage.sources.length > 0 && (
+                          <div className="source-chips" aria-label="Cited pages">
+                            {chatMessage.sources.map((src) => (
+                              <span className="source-chip" key={`p-${src.page}`}>
+                                p. {src.page}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      {timestamp && <span className="message-time">{timestamp}</span>}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {!isLoadingChat && !isSending && !hasUserMessages && !documentMissing && (
+                <div className="starter-prompts" aria-label="Suggested questions">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      type="button"
+                      key={prompt}
+                      className="starter-prompt-chip"
+                      onClick={() => sendMessage(prompt, { appendUserMessage: true })}
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {isSending && (
+                <div className="message assistant loading-message" role="status" aria-live="polite">
+                  <span className="typing-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  Generating answer...
+                </div>
+              )}
+              {error && (
+                <div className="inline-error-row" role="alert">
+                  <p className="chat-error">{error}</p>
+                  {failedPrompt && !documentMissing && (
+                    <button
+                      type="button"
+                      className="retry-button"
+                      onClick={() => sendMessage(failedPrompt, { appendUserMessage: false })}
+                      disabled={isSending}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
+              <div ref={messagesEndRef} />
+            </div>
+
+            <form className="composer" onSubmit={handleSubmit}>
+              <input
+                type="text"
+                value={input}
+                maxLength={2000}
+                placeholder="Ask anything about your PDF..."
+                onChange={(event) => setInput(event.target.value)}
+                onKeyDown={handleInputKeyDown}
+                disabled={isSending || isLoadingChat || documentMissing}
+              />
+              <button
+                className="button"
+                type="submit"
+                disabled={isSending || isLoadingChat || documentMissing || !input.trim()}
+              >
+                {isSending && <span className="button-spinner" aria-hidden="true" />}
+                {isSending ? "Generating..." : "Send"}
+              </button>
+            </form>
+          </div>
+        )}
       </section>
 
       {deleteTarget && (
@@ -543,6 +619,41 @@ const Chat = () => {
                 disabled={Boolean(deletingId)}
               >
                 {deletingId ? "Deleting..." : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showClearModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-modal-title"
+          onClick={() => !isClearingChat && setShowClearModal(false)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 id="clear-modal-title">Clear chat history?</h3>
+            <p className="lead modal-copy">
+              This removes all saved messages for <strong>{currentDocument?.filename || "this PDF"}</strong>. Your PDF stays uploaded and indexed so you can start a fresh conversation.
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button secondary small-button"
+                onClick={() => setShowClearModal(false)}
+                disabled={isClearingChat}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button danger-button small-button"
+                onClick={confirmClearChat}
+                disabled={isClearingChat}
+              >
+                {isClearingChat ? "Clearing..." : "Clear chat"}
               </button>
             </div>
           </div>

@@ -23,8 +23,8 @@ const Home = () => {
                 <span className="nav-user-label" title={user.email}>
                   {user.name || user.email}
                 </span>
-                <button className="button secondary small-button" type="button" onClick={() => navigate("/get-pdf")}>
-                  Workspace
+                <button className="button secondary small-button" type="button" onClick={() => navigate("/chat")}>
+                  History
                 </button>
                 <button className="button ghost-button small-button" type="button" onClick={logout}>
                   Sign out
@@ -63,9 +63,9 @@ const Home = () => {
               </button>
               <button
                 className="button secondary"
-                onClick={() => navigate(user ? "/get-pdf" : "/login")}
+                onClick={() => navigate(user ? "/chat" : "/login")}
               >
-                {user ? "Open Workspace" : "Sign in"}
+                {user ? "Open History" : "Sign in"}
               </button>
             </div>
 
