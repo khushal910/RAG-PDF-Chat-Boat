@@ -9,11 +9,12 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from src.config import (
+    AI_PROVIDER,
     ALLOWED_ORIGINS,
     ALLOWED_ORIGIN_REGEX,
+    IS_AI_CONFIGURED,
     IS_PRODUCTION,
     JWT_SECRET_KEY,
-    MISTRAL_API_KEY,
     MONGODB_URI,
 )
 from src.router.auth_router import auth_router
@@ -114,13 +115,14 @@ def health_ready():
             logger.error("Health check MongoDB failure: %s", exc)
 
     jwt_ok = bool(JWT_SECRET_KEY and len(JWT_SECRET_KEY) >= 32)
-    mistral_ok = bool(MISTRAL_API_KEY)
+    ai_ok = bool(IS_AI_CONFIGURED)
 
     payload = {
-        "status": "ok" if (mongo_ok and mistral_ok and jwt_ok) else "degraded",
+        "status": "ok" if (mongo_ok and ai_ok and jwt_ok) else "degraded",
         "mongodb_connected": mongo_ok,
         "vector_index_ready": vector_index_ok,
-        "mistral_configured": mistral_ok,
+        "ai_provider": AI_PROVIDER,
+        "ai_configured": ai_ok,
         "auth_configured": jwt_ok,
     }
     status_code = 200 if mongo_ok else 503

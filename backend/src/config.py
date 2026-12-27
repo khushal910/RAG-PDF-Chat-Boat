@@ -27,11 +27,32 @@ def _parse_origins(value: str | None) -> list[str]:
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower() or "development"
 IS_PRODUCTION = ENVIRONMENT == "production"
 
+# AI Providers (Google Gemini free tier is preferred; Mistral remains supported via AI_PROVIDER=mistral)
+AI_TIMEOUT_SECONDS = float(os.getenv("AI_TIMEOUT_SECONDS", os.getenv("MISTRAL_TIMEOUT_SECONDS", "30")))
+AI_MAX_RETRIES = int(os.getenv("AI_MAX_RETRIES", os.getenv("MISTRAL_MAX_RETRIES", "2")))
+EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "1024"))
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001").strip() or "gemini-embedding-001"
+
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
 MISTRAL_CHAT_MODEL = os.getenv("MISTRAL_CHAT_MODEL", "mistral-small-latest").strip() or "mistral-small-latest"
 MISTRAL_EMBED_MODEL = os.getenv("MISTRAL_EMBED_MODEL", "mistral-embed").strip() or "mistral-embed"
-MISTRAL_TIMEOUT_SECONDS = float(os.getenv("MISTRAL_TIMEOUT_SECONDS", "30"))
-MISTRAL_MAX_RETRIES = int(os.getenv("MISTRAL_MAX_RETRIES", "2"))
+MISTRAL_TIMEOUT_SECONDS = AI_TIMEOUT_SECONDS
+MISTRAL_MAX_RETRIES = AI_MAX_RETRIES
+
+_requested_provider = os.getenv("AI_PROVIDER", "auto").strip().lower() or "auto"
+if _requested_provider in {"gemini", "mistral"}:
+    AI_PROVIDER = _requested_provider
+elif GEMINI_API_KEY:
+    AI_PROVIDER = "gemini"
+elif MISTRAL_API_KEY:
+    AI_PROVIDER = "mistral"
+else:
+    AI_PROVIDER = "gemini"
+
+IS_AI_CONFIGURED = bool(GEMINI_API_KEY if AI_PROVIDER == "gemini" else MISTRAL_API_KEY)
 
 MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
 MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "rag_pdf_chat").strip() or "rag_pdf_chat"
