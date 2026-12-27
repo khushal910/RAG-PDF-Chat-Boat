@@ -110,6 +110,7 @@ def _search_with_atlas_vector_search(
             "$project": {
                 "_id": 0,
                 "pdf_id": 1,
+                "chat_id": 1,
                 "text": 1,
                 "page_number": 1,
                 "chunk_index": 1,
@@ -125,6 +126,7 @@ def _search_with_cosine_fallback(
     pdf_ids: list[str],
     user_id: str,
     candidate_limit: int,
+    chat_id: str | None = None,
 ) -> list[dict[str, Any]]:
     db = get_db()
     query_filter: dict[str, Any] = (
@@ -132,11 +134,24 @@ def _search_with_cosine_fallback(
         if len(pdf_ids) == 1
         else {"pdf_id": {"$in": pdf_ids}, "user_id": user_id}
     )
+    if chat_id:
+        query_filter["$or"] = [
+            {"chat_id": chat_id},
+            {"chat_id": {"$exists": False}},
+        ]
     docs = (
         db["chunks"]
         .find(
             query_filter,
-            {"_id": 0, "pdf_id": 1, "text": 1, "embedding": 1, "page_number": 1, "chunk_index": 1},
+            {
+                "_id": 0,
+                "pdf_id": 1,
+                "chat_id": 1,
+                "text": 1,
+                "embedding": 1,
+                "page_number": 1,
+                "chunk_index": 1,
+            },
         )
         .limit(_FALLBACK_MAX_CHUNKS)
     )
@@ -151,6 +166,7 @@ def _search_with_cosine_fallback(
         scored.append(
             {
                 "pdf_id": doc.get("pdf_id", ""),
+                "chat_id": doc.get("chat_id"),
                 "text": text,
                 "page_number": doc.get("page_number"),
                 "chunk_index": doc.get("chunk_index", 0),
@@ -168,12 +184,14 @@ def search_similar_chunks_across_pdfs(
     user_id: str,
     top_k: int = TOP_K_CHUNKS,
     min_score: float = MIN_SIMILARITY_SCORE,
+    chat_id: str | None = None,
 ) -> list[dict[str, Any]]:
     global _fallback_logged
 
     unique_ids = list(dict.fromkeys([pid for pid in pdf_ids if pid]))
     if not unique_ids:
         return []
+    allowed_pdf_set = set(unique_ids)
 
     effective_top_k = _dynamic_top_k(len(unique_ids), top_k)
     candidate_limit = effective_top_k * (2 if len(unique_ids) > 1 else 1)
@@ -194,8 +212,16 @@ def search_similar_chunks_across_pdfs(
 
     if not results:
         results = _search_with_cosine_fallback(
-            query_embedding, unique_ids, user_id, candidate_limit
+            query_embedding, unique_ids, user_id, candidate_limit, chat_id=chat_id
         )
+
+    # Defense-in-depth: strictly enforce both pdf_id membership and chat_id ownership
+    results = [
+        item
+        for item in results
+        if str(item.get("pdf_id") or "") in allowed_pdf_set
+        and (not chat_id or item.get("chat_id") in {None, chat_id})
+    ]
 
     if min_score > 0:
         results = [item for item in results if float(item.get("score", 0.0)) >= min_score]

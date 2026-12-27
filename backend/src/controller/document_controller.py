@@ -27,9 +27,19 @@ def _sanitize_title(raw_title: str) -> str:
     return cleaned[:160]
 
 
-def list_pdfs_controller(current_user: dict, limit: int = 50, search: str = "") -> dict:
+def list_pdfs_controller(
+    current_user: dict,
+    limit: int = 50,
+    search: str = "",
+    chat_id: str = "",
+) -> dict:
     try:
-        documents = list_documents(current_user["user_id"], limit=limit, search=search)
+        documents = list_documents(
+            current_user["user_id"],
+            limit=limit,
+            search=search,
+            chat_id=chat_id,
+        )
     except PyMongoError as exc:
         logger.error("List PDFs DB error: %s", exc)
         raise HTTPException(

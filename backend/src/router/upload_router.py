@@ -1,13 +1,12 @@
-from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
-from src.config import MAX_MESSAGE_LENGTH, MAX_PDFS_PER_CHAT
+from src.config import MAX_MESSAGE_LENGTH
 from src.controller.chat_controller import chat_controller
 from src.controller.chats_controller import (
-    attach_pdfs_controller,
     create_chat_controller,
     delete_chat_controller,
-    detach_pdf_controller,
+    delete_pdf_from_chat_controller,
     get_chat_detail_controller,
     list_chats_controller,
     rename_chat_controller,
@@ -73,7 +72,6 @@ def chat_with_pdf(
 ):
     target_chat_id = payload.chat_id or payload.pdf_id or ""
     if not target_chat_id:
-        from fastapi import HTTPException, status
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="chat_id or pdf_id is required.",
@@ -81,19 +79,14 @@ def chat_with_pdf(
     return chat_controller(target_chat_id, payload.message, current_user)
 
 
-# ---------- Multi-PDF Chat Routes ----------
+# ---------- Strictly Isolated Per-Chat Multi-PDF Routes ----------
 
 class CreateChatRequest(BaseModel):
     title: str = Field(default="", max_length=160)
-    pdf_ids: list[str] = Field(default_factory=list, max_length=MAX_PDFS_PER_CHAT)
 
 
 class RenameChatRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=160)
-
-
-class AttachPdfsRequest(BaseModel):
-    pdf_ids: list[str] = Field(..., min_length=1, max_length=MAX_PDFS_PER_CHAT)
 
 
 @router.get("/chats")
@@ -117,7 +110,7 @@ def create_chat_route(
     current_user: dict = Depends(get_current_user),
     _: None = Depends(require_csrf_header),
 ):
-    return create_chat_controller(current_user, title=payload.title, pdf_ids=payload.pdf_ids)
+    return create_chat_controller(current_user, title=payload.title)
 
 
 @router.get("/chats/{chat_id}")
@@ -169,22 +162,9 @@ def upload_pdfs_to_chat_route(
     return upload_pdfs_to_chat_controller(chat_id, files, current_user)
 
 
-@router.post("/chats/{chat_id}/pdfs/attach")
-@limiter.limit("30/minute")
-def attach_pdfs_route(
-    payload: AttachPdfsRequest,
-    request: Request,
-    response: Response,
-    chat_id: str = Path(..., pattern=UUID_PATTERN),
-    current_user: dict = Depends(get_current_user),
-    _: None = Depends(require_csrf_header),
-):
-    return attach_pdfs_controller(chat_id, payload.pdf_ids, current_user)
-
-
 @router.delete("/chats/{chat_id}/pdfs/{pdf_id}")
 @limiter.limit("30/minute")
-def detach_pdf_route(
+def delete_pdf_from_chat_route(
     request: Request,
     response: Response,
     chat_id: str = Path(..., pattern=UUID_PATTERN),
@@ -192,10 +172,10 @@ def detach_pdf_route(
     current_user: dict = Depends(get_current_user),
     _: None = Depends(require_csrf_header),
 ):
-    return detach_pdf_controller(chat_id, pdf_id, current_user)
+    return delete_pdf_from_chat_controller(chat_id, pdf_id, current_user)
 
 
-# ---------- PDF Library Routes ----------
+# ---------- Per-Chat PDF Endpoints (cross-chat listing blocked) ----------
 
 class RenamePdfRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=160)
@@ -206,11 +186,12 @@ class RenamePdfRequest(BaseModel):
 def list_pdfs(
     request: Request,
     response: Response,
+    chat_id: str = Query(..., pattern=UUID_PATTERN),
     limit: int = Query(default=50, ge=1, le=100),
     q: str = Query(default="", max_length=120),
     current_user: dict = Depends(get_current_user),
 ):
-    return list_pdfs_controller(current_user, limit=limit, search=q)
+    return list_pdfs_controller(current_user, limit=limit, search=q, chat_id=chat_id)
 
 
 @router.get("/pdfs/{pdf_id}")

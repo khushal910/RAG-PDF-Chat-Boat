@@ -69,13 +69,15 @@ def _ensure_indexes(db: Database) -> None:
     db["password_reset_tokens"].create_index([("user_id", ASCENDING)])
     db["password_reset_tokens"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
-    # Documents, chats, chunks, messages (all scoped by user_id)
+    # Documents, chats, chunks, messages (all strictly scoped by user_id + chat_id)
     db["documents"].create_index([("pdf_id", ASCENDING)], unique=True)
+    db["documents"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING)])
     db["documents"].create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
-    db["documents"].create_index([("user_id", ASCENDING), ("content_hash", ASCENDING)])
+    db["documents"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING), ("content_hash", ASCENDING)])
     db["chats"].create_index([("chat_id", ASCENDING)], unique=True)
     db["chats"].create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
     db["chunks"].create_index([("pdf_id", ASCENDING), ("user_id", ASCENDING), ("chunk_index", ASCENDING)])
+    db["chunks"].create_index([("user_id", ASCENDING), ("chat_id", ASCENDING), ("pdf_id", ASCENDING)])
     db["messages"].create_index([("pdf_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
     db["messages"].create_index([("chat_id", ASCENDING), ("user_id", ASCENDING), ("created_at", ASCENDING)])
 
@@ -122,6 +124,7 @@ def _serialize_document(
 
     return {
         "pdf_id": doc["pdf_id"],
+        "chat_id": doc.get("chat_id", doc["pdf_id"]),
         "filename": doc.get("filename", "Untitled.pdf"),
         "size_bytes": doc.get("size_bytes", 0),
         "page_count": doc.get("page_count", 0),
@@ -381,12 +384,20 @@ def get_user_storage_usage(user_id: str) -> tuple[int, int]:
     return int(rows[0].get("count", 0)), int(rows[0].get("total_bytes", 0))
 
 
-def find_document_by_hash(user_id: str, content_hash: str) -> dict[str, Any] | None:
+def find_document_by_hash(
+    user_id: str,
+    content_hash: str,
+    chat_id: str | None = None,
+) -> dict[str, Any] | None:
     db = get_db()
-    doc = db["documents"].find_one(
-        {"user_id": user_id, "content_hash": content_hash, "status": "ready"},
-        {"_id": 0},
-    )
+    query: dict[str, Any] = {
+        "user_id": user_id,
+        "content_hash": content_hash,
+        "status": "ready",
+    }
+    if chat_id:
+        query["chat_id"] = chat_id
+    doc = db["documents"].find_one(query, {"_id": 0})
     return _serialize_document(doc) if doc else None
 
 
@@ -399,12 +410,15 @@ def store_document_and_chunks(
     content_hash: str,
     chunk_records: list[dict[str, Any]],
     embeddings: list[list[float]],
+    chat_id: str | None = None,
 ) -> dict[str, Any]:
     db = get_db()
     now = _utc_now()
+    scoped_chat_id = (chat_id or pdf_id).strip()
 
     document = {
         "user_id": user_id,
+        "chat_id": scoped_chat_id,
         "pdf_id": pdf_id,
         "filename": filename,
         "size_bytes": size_bytes,
@@ -422,6 +436,7 @@ def store_document_and_chunks(
         chunk_docs = [
             {
                 "user_id": user_id,
+                "chat_id": scoped_chat_id,
                 "pdf_id": pdf_id,
                 "chunk_index": record["chunk_index"],
                 "page_number": record["page_number"],
@@ -447,10 +462,18 @@ def store_document_and_chunks(
     return _serialize_document(document)
 
 
-def list_documents(user_id: str, limit: int = 50, search: str = "") -> list[dict[str, Any]]:
+def list_documents(
+    user_id: str,
+    limit: int = 50,
+    search: str = "",
+    chat_id: str = "",
+) -> list[dict[str, Any]]:
+    _ensure_legacy_chats_for_user(user_id)
     db = get_db()
     safe_limit = max(1, min(limit, 100))
     query: dict[str, Any] = {"user_id": user_id, "status": "ready"}
+    if chat_id:
+        query["chat_id"] = chat_id
     clean_search = (search or "").strip()
     if clean_search:
         import re
@@ -600,25 +623,40 @@ def _ensure_legacy_chats_for_user(user_id: str) -> None:
                     "updated_at": updated,
                 }
             )
-        # Backfill chat_id onto legacy messages for this pdf_id so aggregations stay simple and fast
+        # Backfill chat_id onto legacy documents, chunks, and messages so isolation is always strict
+        db["chunks"].update_many(
+            {"user_id": user_id, "pdf_id": pdf_id, "chat_id": {"$exists": False}},
+            {"$set": {"chat_id": pdf_id}},
+        )
         db["messages"].update_many(
             {"user_id": user_id, "pdf_id": pdf_id, "chat_id": {"$exists": False}},
             {"$set": {"chat_id": pdf_id}},
         )
+        doc_update: dict[str, Any] = {"legacy_chat_migrated": True}
+        if not doc.get("chat_id"):
+            doc_update["chat_id"] = pdf_id
         db["documents"].update_one(
             {"pdf_id": pdf_id, "user_id": user_id},
-            {"$set": {"legacy_chat_migrated": True}},
+            {"$set": doc_update},
         )
 
 
-def _get_documents_map(user_id: str, pdf_ids: list[str]) -> dict[str, dict[str, Any]]:
+def _get_documents_map(
+    user_id: str,
+    pdf_ids: list[str],
+    chat_id: str | None = None,
+) -> dict[str, dict[str, Any]]:
     if not pdf_ids:
         return {}
     db = get_db()
-    docs = db["documents"].find(
-        {"user_id": user_id, "pdf_id": {"$in": pdf_ids}, "status": "ready"},
-        {"_id": 0},
-    )
+    query: dict[str, Any] = {
+        "user_id": user_id,
+        "pdf_id": {"$in": pdf_ids},
+        "status": "ready",
+    }
+    if chat_id:
+        query["chat_id"] = chat_id
+    docs = db["documents"].find(query, {"_id": 0})
     return {doc["pdf_id"]: _serialize_document(doc) for doc in docs}
 
 
@@ -640,7 +678,7 @@ def create_chat(
         "updated_at": now,
     }
     db["chats"].insert_one(chat_doc)
-    docs_map = _get_documents_map(user_id, unique_pdf_ids)
+    docs_map = _get_documents_map(user_id, unique_pdf_ids, chat_id=chat_id)
     return _serialize_chat(chat_doc, docs_map, {"message_count": 0})
 
 
@@ -663,10 +701,14 @@ def list_chats(user_id: str, limit: int = 50, search: str = "") -> list[dict[str
     if not chats:
         return []
 
-    all_pdf_ids = list({pid for c in chats for pid in (c.get("pdf_ids") or [])})
-    docs_map = _get_documents_map(user_id, all_pdf_ids)
-
     chat_ids = [c["chat_id"] for c in chats]
+    docs_by_chat: dict[str, dict[str, dict[str, Any]]] = {}
+    for doc in db["documents"].find(
+        {"user_id": user_id, "chat_id": {"$in": chat_ids}, "status": "ready"},
+        {"_id": 0},
+    ):
+        docs_by_chat.setdefault(doc["chat_id"], {})[doc["pdf_id"]] = _serialize_document(doc)
+
     message_stats: dict[str, dict[str, Any]] = {}
     pipeline = [
         {"$match": {"user_id": user_id, "chat_id": {"$in": chat_ids}}},
@@ -684,7 +726,10 @@ def list_chats(user_id: str, limit: int = 50, search: str = "") -> list[dict[str
     for row in db["messages"].aggregate(pipeline):
         message_stats[row["_id"]] = row
 
-    return [_serialize_chat(c, docs_map, message_stats.get(c["chat_id"])) for c in chats]
+    return [
+        _serialize_chat(c, docs_by_chat.get(c["chat_id"], {}), message_stats.get(c["chat_id"]))
+        for c in chats
+    ]
 
 
 def get_chat(chat_id: str, user_id: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -694,7 +739,7 @@ def get_chat(chat_id: str, user_id: str) -> tuple[dict[str, Any] | None, list[di
     if not chat:
         return None, []
     pdf_ids = list(chat.get("pdf_ids") or [])
-    docs_map = _get_documents_map(user_id, pdf_ids)
+    docs_map = _get_documents_map(user_id, pdf_ids, chat_id=chat_id)
     attached_docs = [docs_map[pid] for pid in pdf_ids if pid in docs_map]
     message_count = db["messages"].count_documents({"chat_id": chat_id, "user_id": user_id})
     return _serialize_chat(chat, docs_map, {"message_count": message_count}), attached_docs
@@ -711,7 +756,7 @@ def rename_chat(chat_id: str, user_id: str, title: str) -> dict[str, Any] | None
     )
     if not chat:
         return None
-    docs_map = _get_documents_map(user_id, list(chat.get("pdf_ids") or []))
+    docs_map = _get_documents_map(user_id, list(chat.get("pdf_ids") or []), chat_id=chat_id)
     message_count = db["messages"].count_documents({"chat_id": chat_id, "user_id": user_id})
     return _serialize_chat(chat, docs_map, {"message_count": message_count})
 
@@ -719,26 +764,29 @@ def rename_chat(chat_id: str, user_id: str, title: str) -> dict[str, Any] | None
 def delete_chat(chat_id: str, user_id: str) -> bool:
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
-    existing = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1})
+    existing = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1, "pdf_ids": 1})
     if not existing:
         return False
-    db["messages"].delete_many({"chat_id": chat_id, "user_id": user_id})
+    # Delete all chunks, documents, and messages strictly belonging to this chat (no orphaned PDFs)
+    db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id})
+    db["documents"].delete_many({"user_id": user_id, "chat_id": chat_id})
+    db["messages"].delete_many({"user_id": user_id, "chat_id": chat_id})
     result = db["chats"].delete_one({"chat_id": chat_id, "user_id": user_id})
     return result.deleted_count == 1
 
 
-def attach_pdfs_to_chat(
+def add_pdf_ids_to_chat(
     chat_id: str,
     user_id: str,
     pdf_ids: list[str],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Attaches ONLY PDFs that were uploaded directly into this exact (user_id, chat_id)."""
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
-    valid_map = _get_documents_map(user_id, pdf_ids)
+    valid_map = _get_documents_map(user_id, pdf_ids, chat_id=chat_id)
     valid_ids = [pid for pid in dict.fromkeys(pdf_ids) if pid in valid_map]
     if not valid_ids:
-        chat, attached = get_chat(chat_id, user_id)
-        return chat, attached
+        return get_chat(chat_id, user_id)
 
     updated = db["chats"].find_one_and_update(
         {"chat_id": chat_id, "user_id": user_id},
@@ -752,19 +800,34 @@ def attach_pdfs_to_chat(
     if not updated:
         return None, []
     all_ids = list(updated.get("pdf_ids") or [])
-    docs_map = _get_documents_map(user_id, all_ids)
+    docs_map = _get_documents_map(user_id, all_ids, chat_id=chat_id)
     attached = [docs_map[pid] for pid in all_ids if pid in docs_map]
     message_count = db["messages"].count_documents({"chat_id": chat_id, "user_id": user_id})
     return _serialize_chat(updated, docs_map, {"message_count": message_count}), attached
 
 
-def detach_pdf_from_chat(
+def delete_pdf_from_chat(
     chat_id: str,
     user_id: str,
     pdf_id: str,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """Permanently deletes a PDF and its chunks from this exact (user_id, chat_id)."""
     _ensure_legacy_chats_for_user(user_id)
     db = get_db()
+    chat_exists = db["chats"].find_one({"chat_id": chat_id, "user_id": user_id}, {"_id": 1})
+    if not chat_exists:
+        return None, [], False
+
+    doc_exists = db["documents"].find_one(
+        {"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id},
+        {"_id": 1},
+    )
+    if not doc_exists:
+        chat, attached = get_chat(chat_id, user_id)
+        return chat, attached, False
+
+    db["chunks"].delete_many({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
+    db["documents"].delete_one({"user_id": user_id, "chat_id": chat_id, "pdf_id": pdf_id})
     updated = db["chats"].find_one_and_update(
         {"chat_id": chat_id, "user_id": user_id},
         {
@@ -775,12 +838,12 @@ def detach_pdf_from_chat(
         return_document=True,
     )
     if not updated:
-        return None, []
+        return None, [], True
     all_ids = list(updated.get("pdf_ids") or [])
-    docs_map = _get_documents_map(user_id, all_ids)
+    docs_map = _get_documents_map(user_id, all_ids, chat_id=chat_id)
     attached = [docs_map[pid] for pid in all_ids if pid in docs_map]
     message_count = db["messages"].count_documents({"chat_id": chat_id, "user_id": user_id})
-    return _serialize_chat(updated, docs_map, {"message_count": message_count}), attached
+    return _serialize_chat(updated, docs_map, {"message_count": message_count}), attached, True
 
 
 def save_chat_message_pair(

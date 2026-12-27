@@ -72,7 +72,12 @@ def chat_controller(chat_id: str, message: str, current_user: dict) -> dict:
     try:
         history = get_chat_messages(clean_chat_id, user_id, limit=CHAT_HISTORY_LIMIT)
         query_embedding = create_query_embedding(clean_message)
-        similar_chunks = search_similar_chunks_across_pdfs(query_embedding, pdf_ids, user_id)
+        similar_chunks = search_similar_chunks_across_pdfs(
+            query_embedding,
+            pdf_ids,
+            user_id,
+            chat_id=clean_chat_id,
+        )
     except RuntimeError as exc:
         logger.error("Chat search config error: %s", exc)
         raise HTTPException(
@@ -91,9 +96,12 @@ def chat_controller(chat_id: str, message: str, current_user: dict) -> dict:
             detail="Failed to search document context. Please try again.",
         ) from exc
 
-    # Enrich each chunk with its document filename so the prompt and citations stay unambiguous
+    # Strictly keep only chunks belonging to PDFs owned by this exact (user_id, chat_id)
+    similar_chunks = [
+        chunk for chunk in similar_chunks if str(chunk.get("pdf_id") or "") in filename_map
+    ]
     for chunk in similar_chunks:
-        chunk["filename"] = filename_map.get(str(chunk.get("pdf_id") or ""), "Document.pdf")
+        chunk["filename"] = filename_map[str(chunk["pdf_id"])]
 
     if not similar_chunks:
         ai_answer = _NOT_FOUND_ANSWER
