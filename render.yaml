@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: rag-pdf-chat-backend
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: MISTRAL_CHAT_MODEL
+        value: mistral-small-latest
+      - key: MISTRAL_EMBED_MODEL
+        value: mistral-embed
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB_NAME
+        value: rag_pdf_chat
+      - key: MONGODB_VECTOR_INDEX
+        value: pdf_chunks_vector_index
+      - key: USE_ATLAS_VECTOR_SEARCH
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: ALLOWED_ORIGIN_REGEX
+        sync: false
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "15"
+      - key: TOP_K_CHUNKS
+        value: "5"
+      - key: CHAT_HISTORY_LIMIT
+        value: "10"
