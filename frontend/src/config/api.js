@@ -27,6 +27,9 @@ export const API_ENDPOINTS = {
     logout: apiBaseUrl ? `${apiBaseUrl}/api/auth/logout` : "",
     logoutAll: apiBaseUrl ? `${apiBaseUrl}/api/auth/logout-all` : "",
     me: apiBaseUrl ? `${apiBaseUrl}/api/auth/me` : "",
+    forgotPassword: apiBaseUrl ? `${apiBaseUrl}/api/auth/forgot-password` : "",
+    verifyResetOtp: apiBaseUrl ? `${apiBaseUrl}/api/auth/verify-reset-otp` : "",
+    resetPassword: apiBaseUrl ? `${apiBaseUrl}/api/auth/reset-password` : "",
   },
 };
 

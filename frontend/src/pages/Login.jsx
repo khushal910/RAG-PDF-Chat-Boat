@@ -7,6 +7,7 @@ const Login = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = location.state?.from || "/get-pdf";
+  const passwordResetSuccess = Boolean(location.state?.passwordReset);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -57,6 +58,12 @@ const Login = () => {
             Sign in with your email and password. Sessions stay signed in securely for 7 days.
           </p>
 
+          {passwordResetSuccess && (
+            <p className="auth-notice" role="status">
+              Password reset successfully. Sign in with your new password.
+            </p>
+          )}
+
           <form className="auth-form" onSubmit={handleSubmit}>
             <label className="field-group">
               <span>Email</span>
@@ -72,7 +79,12 @@ const Login = () => {
             </label>
 
             <label className="field-group">
-              <span>Password</span>
+              <span className="field-label-row">
+                <span>Password</span>
+                <Link to="/forgot-password" className="field-link">
+                  Forgot password?
+                </Link>
+              </span>
               <div className="password-input-wrap">
                 <input
                   type={showPassword ? "text" : "password"}

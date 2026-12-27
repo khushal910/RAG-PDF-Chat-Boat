@@ -1,6 +1,7 @@
 import { Navigate, createBrowserRouter } from "react-router-dom";
 import ProtectedRoute from "../components/ProtectedRoute.jsx";
 import Chat from "../pages/Chat.jsx";
+import ForgotPassword from "../pages/ForgotPassword.jsx";
 import GetPdf from "../pages/GetPdf.jsx";
 import Home from "../pages/Home.jsx";
 import Login from "../pages/Login.jsx";
@@ -18,6 +19,10 @@ const router = createBrowserRouter([
   {
     path: "/register",
     element: <Register />,
+  },
+  {
+    path: "/forgot-password",
+    element: <ForgotPassword />,
   },
   {
     path: "/get-pdf",
