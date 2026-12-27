@@ -66,6 +66,11 @@ const Chat = () => {
   const isSending = Boolean(pdf_id) && sendingPdfId === pdf_id;
   const failedPrompt = failedState.pdfId === pdf_id ? failedState.prompt : "";
   const hasUserMessages = messages.some((msg) => msg.role === "user");
+  const displayedDocument = hasPdfId
+    ? currentDocument?.pdf_id === pdf_id
+      ? currentDocument
+      : documents.find((doc) => doc.pdf_id === pdf_id) || null
+    : null;
 
   const messagesEndRef = useRef(null);
   const chatAbortRef = useRef(null);
@@ -347,17 +352,17 @@ const Chat = () => {
           : "ready";
 
   const headerMetaParts = [];
-  if (hasPdfId && currentDocument) {
-    if (currentDocument.page_count) {
+  if (hasPdfId && displayedDocument) {
+    if (displayedDocument.page_count) {
       headerMetaParts.push(
-        `${currentDocument.page_count} ${currentDocument.page_count === 1 ? "page" : "pages"}`,
+        `${displayedDocument.page_count} ${displayedDocument.page_count === 1 ? "page" : "pages"}`,
       );
     }
-    const sizeText = formatBytes(currentDocument.size_bytes);
+    const sizeText = formatBytes(displayedDocument.size_bytes);
     if (sizeText) headerMetaParts.push(sizeText);
-    if (currentDocument.message_count > 0) {
+    if (displayedDocument.message_count > 0) {
       headerMetaParts.push(
-        `${currentDocument.message_count} ${currentDocument.message_count === 1 ? "message" : "messages"}`,
+        `${displayedDocument.message_count} ${displayedDocument.message_count === 1 ? "message" : "messages"}`,
       );
     }
   }
@@ -415,9 +420,9 @@ const Chat = () => {
 
             <div className="chat-title-block">
               <p className="eyebrow">{hasPdfId ? "PDF Chat" : "Workspace History"}</p>
-              <h2 title={hasPdfId ? currentDocument?.filename || "Loading document..." : "Your documents"}>
+              <h2 title={hasPdfId ? displayedDocument?.filename || "Loading document..." : "Your documents"}>
                 {hasPdfId
-                  ? currentDocument?.filename || (isLoadingChat ? "Loading document..." : "Document conversation")
+                  ? displayedDocument?.filename || (isLoadingChat ? "Loading document..." : "Document conversation")
                   : "Pick a conversation"}
               </h2>
               {headerMetaParts.length > 0 && (
@@ -636,7 +641,7 @@ const Chat = () => {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 id="clear-modal-title">Clear chat history?</h3>
             <p className="lead modal-copy">
-              This removes all saved messages for <strong>{currentDocument?.filename || "this PDF"}</strong>. Your PDF stays uploaded and indexed so you can start a fresh conversation.
+              This removes all saved messages for <strong>{displayedDocument?.filename || "this PDF"}</strong>. Your PDF stays uploaded and indexed so you can start a fresh conversation.
             </p>
             <div className="modal-actions">
               <button

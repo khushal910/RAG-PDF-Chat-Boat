@@ -19,7 +19,8 @@ const useDocuments = () => {
     setHistoryError("");
 
     try {
-      const response = await apiFetch(API_ENDPOINTS.pdfs);
+      const url = API_ENDPOINTS.pdfs ? `${API_ENDPOINTS.pdfs}?limit=100` : "";
+      const response = await apiFetch(url);
       const data = await response.json().catch(() => null);
 
       if (!response.ok) {
@@ -49,7 +50,7 @@ const useDocuments = () => {
 
     const initialLoad = async () => {
       try {
-        const response = await apiFetch(API_ENDPOINTS.pdfs);
+        const response = await apiFetch(`${API_ENDPOINTS.pdfs}?limit=100`);
         const data = await response.json().catch(() => null);
 
         if (cancelled) return;
