@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
+import PasswordEyeIcon from "../components/PasswordEyeIcon.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
 
 const Register = () => {
@@ -115,8 +116,9 @@ const Register = () => {
                   className="password-toggle"
                   onClick={() => setShowPassword((prev) => !prev)}
                   aria-label={showPassword ? "Hide password" : "Show password"}
+                  title={showPassword ? "Hide password" : "Show password"}
                 >
-                  {showPassword ? "Hide" : "Show"}
+                  <PasswordEyeIcon visible={showPassword} />
                 </button>
               </div>
             </label>

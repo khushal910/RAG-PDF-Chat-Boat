@@ -910,22 +910,26 @@ h3 {
 }
 
 .password-input-wrap input {
-  padding-right: 64px;
+  padding-right: 46px;
 }
 
 .password-toggle {
   position: absolute;
-  right: 8px;
-  padding: 4px 10px;
+  right: 6px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
   border-radius: 6px;
-  background: var(--panel-soft);
+  background: transparent;
   color: var(--muted);
-  font-size: 0.78rem;
-  font-weight: 700;
+  display: grid;
+  place-items: center;
   cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
 }
 
 .password-toggle:hover {
+  background: var(--panel-soft);
   color: var(--ink);
 }
 

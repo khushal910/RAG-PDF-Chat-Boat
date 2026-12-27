@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import PasswordEyeIcon from "../components/PasswordEyeIcon.jsx";
 import { API_ENDPOINTS, apiFetch, clearAuthTokens, parseApiError } from "../config/api.js";
 import { clearAllChatCache } from "../utils/chatCache.js";
 
@@ -376,8 +377,9 @@ const ForgotPassword = () => {
                       className="password-toggle"
                       onClick={() => setShowPassword((prev) => !prev)}
                       aria-label={showPassword ? "Hide password" : "Show password"}
+                      title={showPassword ? "Hide password" : "Show password"}
                     >
-                      {showPassword ? "Hide" : "Show"}
+                      <PasswordEyeIcon visible={showPassword} />
                     </button>
                   </div>
                 </label>
