@@ -1,13 +1,20 @@
 import logging
 import math
+from typing import Any
 
 from pymongo.errors import PyMongoError
 
-from src.config import MONGODB_VECTOR_INDEX, TOP_K_CHUNKS, USE_ATLAS_VECTOR_SEARCH
+from src.config import (
+    MIN_SIMILARITY_SCORE,
+    MONGODB_VECTOR_INDEX,
+    TOP_K_CHUNKS,
+    USE_ATLAS_VECTOR_SEARCH,
+)
 from src.utils.mongo_db import get_db
 
 logger = logging.getLogger(__name__)
 _fallback_logged = False
+_FALLBACK_MAX_CHUNKS = 1000
 
 
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -24,8 +31,9 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
 def _search_with_atlas_vector_search(
     query_embedding: list[float],
     pdf_id: str,
+    user_id: str,
     top_k: int,
-) -> list[str]:
+) -> list[dict[str, Any]]:
     db = get_db()
     pipeline = [
         {
@@ -33,57 +41,78 @@ def _search_with_atlas_vector_search(
                 "index": MONGODB_VECTOR_INDEX,
                 "path": "embedding",
                 "queryVector": query_embedding,
-                "numCandidates": max(top_k * 10, 50),
+                "numCandidates": max(top_k * 12, 60),
                 "limit": top_k,
-                "filter": {"pdf_id": pdf_id},
+                "filter": {
+                    "$and": [
+                        {"pdf_id": pdf_id},
+                        {"user_id": user_id},
+                    ]
+                },
             }
         },
         {
             "$project": {
                 "_id": 0,
                 "text": 1,
+                "page_number": 1,
+                "chunk_index": 1,
+                "score": {"$meta": "vectorSearchScore"},
             }
         },
     ]
-    results = list(db["chunks"].aggregate(pipeline))
-    return [doc["text"] for doc in results if doc.get("text")]
+    return [doc for doc in db["chunks"].aggregate(pipeline) if doc.get("text")]
 
 
 def _search_with_cosine_fallback(
     query_embedding: list[float],
     pdf_id: str,
+    user_id: str,
     top_k: int,
-) -> list[str]:
+) -> list[dict[str, Any]]:
     db = get_db()
-    docs = db["chunks"].find(
-        {"pdf_id": pdf_id},
-        {"_id": 0, "text": 1, "embedding": 1},
+    docs = (
+        db["chunks"]
+        .find(
+            {"pdf_id": pdf_id, "user_id": user_id},
+            {"_id": 0, "text": 1, "embedding": 1, "page_number": 1, "chunk_index": 1},
+        )
+        .limit(_FALLBACK_MAX_CHUNKS)
     )
 
-    scored: list[tuple[float, str]] = []
+    scored: list[dict[str, Any]] = []
     for doc in docs:
         text = doc.get("text")
         embedding = doc.get("embedding")
         if not text or not embedding:
             continue
-        scored.append((_cosine_similarity(query_embedding, embedding), text))
+        score = _cosine_similarity(query_embedding, embedding)
+        scored.append(
+            {
+                "text": text,
+                "page_number": doc.get("page_number"),
+                "chunk_index": doc.get("chunk_index", 0),
+                "score": score,
+            }
+        )
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [text for _, text in scored[:top_k]]
+    scored.sort(key=lambda item: item["score"], reverse=True)
+    return scored[:top_k]
 
 
 def search_similar_chunks(
     query_embedding: list[float],
     pdf_id: str,
+    user_id: str,
     top_k: int = TOP_K_CHUNKS,
-) -> list[str]:
+    min_score: float = MIN_SIMILARITY_SCORE,
+) -> list[dict[str, Any]]:
     global _fallback_logged
 
+    results: list[dict[str, Any]] = []
     if USE_ATLAS_VECTOR_SEARCH:
         try:
-            atlas_results = _search_with_atlas_vector_search(query_embedding, pdf_id, top_k)
-            if atlas_results:
-                return atlas_results
+            results = _search_with_atlas_vector_search(query_embedding, pdf_id, user_id, top_k)
         except PyMongoError as exc:
             if not _fallback_logged:
                 logger.warning(
@@ -92,4 +121,11 @@ def search_similar_chunks(
                 )
                 _fallback_logged = True
 
-    return _search_with_cosine_fallback(query_embedding, pdf_id, top_k)
+    if not results:
+        results = _search_with_cosine_fallback(query_embedding, pdf_id, user_id, top_k)
+
+    # Filter out low-relevance matches so the model doesn't hallucinate from noise
+    if min_score > 0:
+        results = [item for item in results if float(item.get("score", 0.0)) >= min_score]
+
+    return results
