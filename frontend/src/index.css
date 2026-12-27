@@ -620,6 +620,15 @@ h3 {
   animation: dev-popover-in 160ms ease-out;
 }
 
+.dev-popover::before {
+  content: "";
+  position: absolute;
+  top: -12px;
+  left: 0;
+  right: 0;
+  height: 12px;
+}
+
 .dev-popover-header {
   display: flex;
   align-items: flex-start;

@@ -42,6 +42,30 @@ const Avatar = ({ size = "md" }) => {
 const DeveloperBadge = () => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef(null);
+  const closeTimerRef = useRef(null);
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const handleMouseEnter = () => {
+    clearCloseTimer();
+    setIsOpen(true);
+  };
+
+  const handleMouseLeave = () => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      setIsOpen(false);
+    }, 180);
+  };
+
+  useEffect(() => {
+    return () => clearCloseTimer();
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -67,7 +91,12 @@ const DeveloperBadge = () => {
   }, [isOpen]);
 
   return (
-    <div className="dev-badge-wrap" ref={containerRef}>
+    <div
+      className="dev-badge-wrap"
+      ref={containerRef}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+    >
       <button
         type="button"
         className={`dev-trigger-pill ${isOpen ? "open" : ""}`}
