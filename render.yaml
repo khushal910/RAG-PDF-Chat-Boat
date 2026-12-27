@@ -18,6 +18,22 @@ services:
         value: "15"
       - key: SESSION_EXPIRE_DAYS
         value: "7"
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_SENDER_NAME
+        value: RAG PDF Chat
+      - key: OTP_EXPIRE_MINUTES
+        value: "10"
+      - key: OTP_RESEND_COOLDOWN_SECONDS
+        value: "60"
+      - key: OTP_MAX_ATTEMPTS
+        value: "5"
+      - key: OTP_MAX_SENDS_PER_HOUR
+        value: "5"
+      - key: RESET_TOKEN_EXPIRE_MINUTES
+        value: "10"
       - key: COOKIE_SECURE
         value: "true"
       - key: COOKIE_SAMESITE
