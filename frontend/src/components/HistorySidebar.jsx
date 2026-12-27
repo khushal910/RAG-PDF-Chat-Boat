@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { preloadConversation } from "../utils/chatCache.js";
+import ProfileModal from "./ProfileModal.jsx";
 
 const formatBytes = (bytes) => {
   if (!bytes || bytes <= 0) return "";
@@ -90,12 +91,14 @@ const HistorySidebar = ({
   onRename,
 }) => {
   const navigate = useNavigate();
-  const { user, logout, logoutAll } = useAuth();
+  const { user, logout } = useAuth();
 
   const [searchQuery, setSearchQuery] = useState("");
   const [editingId, setEditingId] = useState("");
   const [editingValue, setEditingValue] = useState("");
   const [renameError, setRenameError] = useState("");
+  const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const hoverTimersRef = useRef(new Map());
 
   const scheduleHoverPreload = (chatId) => {
@@ -206,13 +209,14 @@ const HistorySidebar = ({
   };
 
   const handleSignOut = async () => {
-    await logout();
-    navigate("/login", { replace: true });
-  };
-
-  const handleSignOutAll = async () => {
-    await logoutAll();
-    navigate("/login", { replace: true });
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } finally {
+      setIsSigningOut(false);
+    }
   };
 
   return (
@@ -524,7 +528,12 @@ const HistorySidebar = ({
         </div>
 
         <div className="sidebar-account">
-          <div className="sidebar-account-row">
+          <button
+            type="button"
+            className="sidebar-account-row clickable"
+            onClick={() => setIsProfileOpen(true)}
+            title="Open profile settings"
+          >
             <span className="account-avatar" aria-hidden="true">
               {getInitials(user?.name, user?.email)}
             </span>
@@ -532,22 +541,54 @@ const HistorySidebar = ({
               <strong title={user?.name}>{user?.name || "Account"}</strong>
               <span title={user?.email}>{user?.email}</span>
             </div>
-          </div>
-          <div className="sidebar-account-actions">
-            <button type="button" className="account-link-button" onClick={handleSignOut}>
-              Sign out
-            </button>
-            <button
-              type="button"
-              className="account-link-button danger"
-              onClick={handleSignOutAll}
-              title="Revoke all active 7-day sessions across devices"
+            <svg
+              className="sidebar-account-edit-icon"
+              viewBox="0 0 24 24"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
             >
-              Sign out all
-            </button>
-          </div>
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="sidebar-signout-button"
+            onClick={handleSignOut}
+            disabled={isSigningOut}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="15"
+              height="15"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            {isSigningOut ? "Signing out..." : "Sign out"}
+          </button>
         </div>
       </aside>
+
+      {isProfileOpen && (
+        <ProfileModal
+          onClose={() => setIsProfileOpen(false)}
+          onSignedOut={() => navigate("/login", { replace: true })}
+        />
+      )}
     </>
   );
 };

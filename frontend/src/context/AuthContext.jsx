@@ -156,6 +156,23 @@ export const AuthProvider = ({ children }) => {
     }
   }, []);
 
+  const updateProfile = useCallback(async (name) => {
+    if (!API_ENDPOINTS.auth.me) {
+      throw new Error("API URL is not configured. Set VITE_API_BASE_URL.");
+    }
+    const response = await apiFetch(API_ENDPOINTS.auth.me, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: (name || "").trim() }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.user) {
+      throw new Error(parseApiError(data, "Could not update profile."));
+    }
+    setUser(data.user);
+    return data.user;
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -163,6 +180,7 @@ export const AuthProvider = ({ children }) => {
         isCheckingAuth,
         login,
         register,
+        updateProfile,
         logout,
         logoutAll,
         clearUser,

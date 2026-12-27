@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import DeveloperBadge from "../components/DeveloperBadge.jsx";
+import ProfileModal from "../components/ProfileModal.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
 
 const DEMO_QA = [
@@ -202,6 +203,7 @@ const Home = () => {
   const [isDemoThinking, setIsDemoThinking] = useState(false);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [openFaqIndex, setOpenFaqIndex] = useState(0);
+  const [isProfileOpen, setIsProfileOpen] = useState(false);
   const demoTimerRef = useRef(null);
 
   const selectedDemo = DEMO_QA.find((item) => item.id === selectedDemoId) || DEMO_QA[0];
@@ -256,7 +258,29 @@ const Home = () => {
                 >
                   History
                 </button>
-                <button className="button ghost-button small-button" type="button" onClick={logout}>
+                <button
+                  className="button ghost-button small-button"
+                  type="button"
+                  onClick={() => setIsProfileOpen(true)}
+                >
+                  Profile
+                </button>
+                <button className="signout-button" type="button" onClick={logout}>
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="15"
+                    height="15"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                    <polyline points="16 17 21 12 16 7" />
+                    <line x1="21" y1="12" x2="9" y2="12" />
+                  </svg>
                   Sign out
                 </button>
               </>
@@ -562,6 +586,13 @@ const Home = () => {
           </div>
         </div>
       </footer>
+
+      {isProfileOpen && (
+        <ProfileModal
+          onClose={() => setIsProfileOpen(false)}
+          onSignedOut={() => navigate("/login", { replace: true })}
+        />
+      )}
     </div>
   );
 };
