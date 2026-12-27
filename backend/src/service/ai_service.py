@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from typing import Any
 
@@ -35,7 +36,14 @@ Security & grounding rules:
 - Use prior conversation turns only to resolve follow-up references (like "it", "that", or "the section above").
 - If the answer is not clearly supported by <pdf_context>, respond with:
   "I could not find this in the PDF."
-- Keep answers clear, concise, and well-structured."""
+
+Formatting rules:
+- Write clean, well-structured Markdown so answers are easy to scan.
+- Start with a concise one-line intro sentence when summarizing multiple points.
+- Use short `###` section headings or bold-labeled bullets (`- **Label:** value`) for grouped details.
+- Use nested bullet lists (2-space indent) for sub-items, and Markdown tables when comparing structured data.
+- Use clean inline formatting (`**bold**` for labels, `` `code` `` for identifiers/commands) and never leave empty trailing bullets.
+- Keep answers clear, concise, and faithful to the document."""
 
 
 class AIServiceError(Exception):
@@ -243,6 +251,14 @@ def _generate_with_mistral(
     return str(content).strip()
 
 
+_TRAILING_EMPTY_BULLET_RE = re.compile(r"(?:\n\s*(?:[-*•]|\d+\.)\s*)+$")
+
+
+def _clean_answer_text(text: str) -> str:
+    cleaned = (text or "").replace("\r\n", "\n").strip()
+    return _TRAILING_EMPTY_BULLET_RE.sub("", cleaned).strip()
+
+
 def generate_ai_response(
     chunks: list[dict[str, Any]],
     question: str,
@@ -256,5 +272,5 @@ def generate_ai_response(
     )
 
     if AI_PROVIDER == "gemini":
-        return _generate_with_gemini(user_prompt, trimmed_history)
-    return _generate_with_mistral(user_prompt, trimmed_history)
+        return _clean_answer_text(_generate_with_gemini(user_prompt, trimmed_history))
+    return _clean_answer_text(_generate_with_mistral(user_prompt, trimmed_history))
