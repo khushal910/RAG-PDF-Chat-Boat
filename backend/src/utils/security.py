@@ -107,15 +107,15 @@ def decode_access_token(token: str) -> dict[str, Any]:
 
 
 def extract_access_token(request: Request) -> str | None:
-    cookie_token = request.cookies.get(ACCESS_COOKIE_NAME)
-    if cookie_token:
-        return cookie_token
-
     auth_header = request.headers.get("Authorization", "")
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
         if token:
             return token
+
+    cookie_token = request.cookies.get(ACCESS_COOKIE_NAME)
+    if cookie_token:
+        return cookie_token
     return None
 
 

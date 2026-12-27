@@ -70,6 +70,9 @@ def _issue_session_and_cookies(request: Request, response: Response, user: dict)
             "name": user.get("name", ""),
             "created_at": user.get("created_at"),
         },
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
         "session_expires_in_days": SESSION_EXPIRE_DAYS,
     }
 
@@ -152,8 +155,13 @@ def login_controller(request: Request, response: Response, email: str, password:
         ) from exc
 
 
-def refresh_controller(request: Request, response: Response) -> dict:
-    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+def refresh_controller(
+    request: Request,
+    response: Response,
+    body_refresh_token: str | None = None,
+) -> dict:
+    clean_body_token = (body_refresh_token or "").strip()
+    raw_refresh = clean_body_token or request.cookies.get(REFRESH_COOKIE_NAME)
     if not raw_refresh:
         clear_auth_cookies(response)
         raise HTTPException(
@@ -209,7 +217,12 @@ def refresh_controller(request: Request, response: Response) -> dict:
         )
         set_auth_cookies(response, new_access_token, new_refresh_token, expires_at)
 
-        return {"user": user}
+        return {
+            "user": user,
+            "access_token": new_access_token,
+            "refresh_token": new_refresh_token,
+            "token_type": "bearer",
+        }
     except HTTPException:
         raise
     except PyMongoError as exc:
@@ -220,8 +233,13 @@ def refresh_controller(request: Request, response: Response) -> dict:
         ) from exc
 
 
-def logout_controller(request: Request, response: Response) -> dict:
-    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+def logout_controller(
+    request: Request,
+    response: Response,
+    body_refresh_token: str | None = None,
+) -> dict:
+    clean_body_token = (body_refresh_token or "").strip()
+    raw_refresh = clean_body_token or request.cookies.get(REFRESH_COOKIE_NAME)
     if raw_refresh:
         try:
             session = get_session_by_refresh_hash(hash_token(raw_refresh))

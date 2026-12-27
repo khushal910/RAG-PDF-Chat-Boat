@@ -26,6 +26,10 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, max_length=256)
+
+
 @auth_router.post("/register", status_code=201)
 @limiter.limit("10/hour")
 def register(
@@ -53,9 +57,11 @@ def login(
 def refresh(
     request: Request,
     response: Response,
+    payload: RefreshTokenRequest | None = None,
     _: None = Depends(require_csrf_header),
 ):
-    return refresh_controller(request, response)
+    body_token = payload.refresh_token if payload else None
+    return refresh_controller(request, response, body_refresh_token=body_token)
 
 
 @auth_router.post("/logout")
@@ -63,9 +69,11 @@ def refresh(
 def logout(
     request: Request,
     response: Response,
+    payload: RefreshTokenRequest | None = None,
     _: None = Depends(require_csrf_header),
 ):
-    return logout_controller(request, response)
+    body_token = payload.refresh_token if payload else None
+    return logout_controller(request, response, body_refresh_token=body_token)
 
 
 @auth_router.post("/logout-all")
