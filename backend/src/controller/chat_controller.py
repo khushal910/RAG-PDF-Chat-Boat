@@ -6,7 +6,7 @@ from pymongo.errors import PyMongoError
 from src.config import CHAT_HISTORY_LIMIT
 from src.service.ai_service import generate_ai_response
 from src.service.vector_service import search_similar_chunks
-from src.utils.embedding import create_query_embedding
+from src.utils.embedding import EmbeddingServiceError, create_query_embedding
 from src.utils.mongo_db import get_document, get_messages, save_message_pair
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,11 @@ def chat_controller(pdf_id: str, message: str, current_user: dict) -> dict:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="AI service is misconfigured.",
+        ) from exc
+    except EmbeddingServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
         ) from exc
     except Exception as exc:
         logger.error("Chat retrieval error: %s", exc)

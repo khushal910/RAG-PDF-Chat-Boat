@@ -8,7 +8,7 @@ from fastapi import HTTPException, UploadFile, status
 from pymongo.errors import PyMongoError
 
 from src.config import MAX_PDFS_PER_USER, MAX_UPLOAD_SIZE_MB, MAX_USER_STORAGE_MB
-from src.utils.embedding import create_embeddings
+from src.utils.embedding import EmbeddingServiceError, create_embeddings
 from src.utils.mongo_db import (
     find_document_by_hash,
     get_user_storage_usage,
@@ -130,6 +130,11 @@ def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="AI embedding service is misconfigured.",
+        ) from exc
+    except EmbeddingServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
         ) from exc
     except Exception as exc:
         logger.error("Embedding generation error: %s", exc)
