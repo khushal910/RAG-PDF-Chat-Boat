@@ -5,13 +5,17 @@ description = "FastAPI RAG backend for chatting with PDFs using MongoDB and Mist
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "argon2-cffi>=23.1.0",
     "certifi>=2025.1.31",
+    "email-validator>=2.2.0",
     "fastapi>=0.136.1",
     "langchain-mistralai>=1.1.4",
     "langchain-text-splitters>=1.1.2",
+    "pyjwt>=2.10.0",
     "pymongo>=4.11.0",
     "pypdf>=6.10.2",
     "python-dotenv>=1.2.2",
     "python-multipart>=0.0.27",
+    "slowapi>=0.1.9",
     "uvicorn>=0.46.0",
 ]
