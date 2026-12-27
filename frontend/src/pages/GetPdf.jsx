@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { API_ENDPOINTS } from "../config/api.js";
 
 const GetPdf = () => {
   const [pdfFile, setPdfFile] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [error, setError] = useState("");
   const navigate = useNavigate();
 
   const handleFileChange = (e) => {
@@ -12,11 +14,20 @@ const GetPdf = () => {
     }
 
     const file = e.target.files[0];
+    setError("");
 
-    if (file && file.type === "application/pdf") {
+    if (!file) {
+      setPdfFile(null);
+      return;
+    }
+
+    const isPdf =
+      file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+
+    if (isPdf) {
       setPdfFile(file);
     } else {
-      alert("Please select a valid PDF file");
+      setError("Please select a valid PDF file.");
       setPdfFile(null);
     }
   };
@@ -29,45 +40,43 @@ const GetPdf = () => {
     }
 
     if (!pdfFile) {
-      alert("Please select a PDF file first");
-
+      setError("Please select a PDF file first.");
       return;
     }
 
-    const upload_api = import.meta.env.VITE_UPLOAD_API;
+    const uploadApi = API_ENDPOINTS.upload;
 
-    if (!upload_api) {
-      console.log("UPLOAD_API is not defined");
-
+    if (!uploadApi) {
+      setError("API URL is not configured. Set VITE_API_BASE_URL in your environment.");
       return;
     }
 
     try {
+      setError("");
       setIsUploading(true);
 
       const formData = new FormData();
-
       formData.append("file", pdfFile);
 
-      const response = await fetch(upload_api, {
+      const response = await fetch(uploadApi, {
         method: "POST",
         body: formData,
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
       if (!response.ok || !data?.pdf_id) {
-        alert("Upload failed");
-
+        const detail = Array.isArray(data?.detail)
+          ? data.detail.map((entry) => entry.msg).join(", ")
+          : data?.detail || data?.message || "Upload failed. Please try again.";
+        setError(detail);
         return;
       }
 
       navigate(`/chat/${data.pdf_id}`);
-
-    } catch (error) {
-      console.error(error);
-
-      alert("Something went wrong");
+    } catch (requestError) {
+      console.error(requestError);
+      setError("Could not reach the backend server. Please try again.");
     } finally {
       setIsUploading(false);
     }
@@ -81,7 +90,7 @@ const GetPdf = () => {
             <div className="loading-overlay" role="status" aria-live="polite">
               <span className="spinner" aria-hidden="true" />
               <strong>Uploading PDF</strong>
-              <span>Preparing your chat workspace...</span>
+              <span>Indexing document in MongoDB...</span>
             </div>
           )}
 
@@ -103,7 +112,7 @@ const GetPdf = () => {
                 className="file-input"
                 name="file"
                 type="file"
-                accept=".pdf"
+                accept=".pdf,application/pdf"
                 onChange={handleFileChange}
                 disabled={isUploading}
               />
@@ -113,6 +122,12 @@ const GetPdf = () => {
               <p className="selected-file" title={pdfFile.name}>
                 <span>Selected:</span>
                 <strong>{pdfFile.name}</strong>
+              </p>
+            )}
+
+            {error && (
+              <p className="chat-error" role="alert">
+                {error}
               </p>
             )}
 
