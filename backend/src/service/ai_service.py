@@ -1,42 +1,66 @@
-from dotenv import load_dotenv
+from typing import Any
+
 from langchain_mistralai import ChatMistralAI
-from pathlib import Path
-import os
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
+from src.config import MISTRAL_API_KEY, MISTRAL_CHAT_MODEL
 
-load_dotenv(BASE_DIR / ".env")
+_llm: ChatMistralAI | None = None
 
 
-print(os.getenv("MISTRAL_API_KEY"))
+def _get_llm() -> ChatMistralAI:
+    global _llm
+    if _llm is None:
+        if not MISTRAL_API_KEY:
+            raise RuntimeError("MISTRAL_API_KEY environment variable is not set.")
+        _llm = ChatMistralAI(
+            model=MISTRAL_CHAT_MODEL,
+            api_key=MISTRAL_API_KEY,
+        )
+    return _llm
 
 
-llm = ChatMistralAI(
+def _format_history(history: list[dict[str, Any]] | None) -> str:
+    if not history:
+        return "None"
+    lines: list[str] = []
+    for item in history:
+        role = "User" if item.get("role") == "user" else "Assistant"
+        content = (item.get("content") or "").strip()
+        if content:
+            lines.append(f"{role}: {content}")
+    return "\n".join(lines) if lines else "None"
 
-    model="mistral-small",
 
-    api_key=os.getenv("MISTRAL_API_KEY")
-)
+def generate_ai_response(
+    context: str,
+    question: str,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    llm = _get_llm()
+    history_text = _format_history(history)
 
+    prompt = f"""You are a helpful PDF assistant.
 
-def generate_ai_response(context, question):
+Answer ONLY from the provided PDF context. Use the recent conversation only to resolve follow-up references (such as "it" or "that").
 
-    prompt = f"""
-    You are a helpful PDF assistant.
+If the answer is not found in the provided context, say:
+"I could not find this in the PDF."
 
-    Answer ONLY from the provided context.
+PDF Context:
+{context}
 
-    If answer is not found,
-    say:
-    "I could not find this in the PDF."
+Recent Conversation:
+{history_text}
 
-    Context:
-    {context}
-
-    Question:
-    {question}
-    """
+Question:
+{question}
+"""
 
     response = llm.invoke(prompt)
-
-    return response.content
+    content = response.content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        ).strip()
+    return str(content).strip()
