@@ -1,19 +1,21 @@
 {
   "name": "ai-pdf",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "private": true,
+  "description": "RAG PDF Chat workspace (React frontend + FastAPI backend)",
   "scripts": {
     "frontend": "cd frontend && npm run dev",
     "backend": "cd backend && uv run uvicorn main:app --reload",
-    "dev": "concurrently -n FRONTEND,BACKEND -c blue,green \"npm run frontend\" \"npm run backend\""
+    "dev": "concurrently -n FRONTEND,BACKEND -c blue,green \"npm run frontend\" \"npm run backend\"",
+    "audit": "npm audit && npm --prefix frontend audit"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/khushal910/RAG-PDF-Chat-Boat.git"
   },
-  "keywords": [],
-  "author": "",
+  "engines": {
+    "node": ">=20"
+  },
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
