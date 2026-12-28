@@ -74,7 +74,7 @@ const PIPELINE_STEPS = [
     points: [
       "Strictly filtered by both user_id and pdf_id",
       "Returns the top 5 highest-scoring chunks",
-      "Drops low-relevance noise below score 0.25",
+      "Filters out low-relevance noise before answering",
     ],
     previewTitle: "$vectorSearch · Top 5",
     previewLines: [
@@ -191,7 +191,7 @@ const FAQS = [
   },
   {
     q: "What if I forget my password?",
-    a: "Click Forgot password? on the Sign in page. You'll receive a 6-digit OTP via Brevo (HMAC-SHA256 hashed, expires in 10 minutes, max 5 attempts) to set a new password securely.",
+    a: "Click Forgot password? on the Sign in page. You'll receive a 6-digit OTP via Brevo (securely hashed, short-lived, and rate-limited) to set a new password securely.",
   },
 ];
 
@@ -204,7 +204,18 @@ const Home = () => {
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [openFaqIndex, setOpenFaqIndex] = useState(0);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const demoTimerRef = useRef(null);
+
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    try {
+      await logout();
+    } finally {
+      setIsSigningOut(false);
+    }
+  };
 
   const selectedDemo = DEMO_QA.find((item) => item.id === selectedDemoId) || DEMO_QA[0];
   const activeStep = PIPELINE_STEPS[activeStepIndex] || PIPELINE_STEPS[0];
@@ -265,7 +276,12 @@ const Home = () => {
                 >
                   Profile
                 </button>
-                <button className="signout-button" type="button" onClick={logout}>
+                <button
+                  className="signout-button"
+                  type="button"
+                  onClick={handleSignOut}
+                  disabled={isSigningOut}
+                >
                   <svg
                     viewBox="0 0 24 24"
                     width="15"
@@ -281,7 +297,7 @@ const Home = () => {
                     <polyline points="16 17 21 12 16 7" />
                     <line x1="21" y1="12" x2="9" y2="12" />
                   </svg>
-                  Sign out
+                  {isSigningOut ? "Signing out..." : "Sign out"}
                 </button>
               </>
             ) : (

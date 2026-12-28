@@ -1,80 +1,48 @@
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
 
-const CHATS_LIST_CACHE_KEY = "rag_pdf_chats_list_v2";
-const CHAT_DETAILS_CACHE_KEY = "rag_pdf_chat_details_v2";
+const LEGACY_STORAGE_KEYS = [
+  "rag_pdf_chats_list_v2",
+  "rag_pdf_chat_details_v2",
+  "rag_pdf_docs_cache_v1",
+  "rag_pdf_chats_cache_v1",
+];
 const MAX_CACHED_CONVERSATIONS = 25;
 const LIST_FRESH_MS = 20 * 1000;
 const CHAT_FRESH_MS = 20 * 1000;
 
+// Keep both chat list and message histories strictly in memory (never plaintext sessionStorage)
 let chatsListMemoryCache = null; // { chats: Array, cachedAt: number }
-let chatDetailsMemoryCache = null; // Map<chatId, { chat, documents, messages, cachedAt }>
+let chatDetailsMemoryCache = new Map(); // Map<chatId, { chat, documents, messages, cachedAt }>
 const inFlightChats = new Map(); // Map<chatId, Promise>
 
-const readSessionJson = (key) => {
+const purgeLegacySessionStorage = () => {
   try {
-    const raw = window.sessionStorage.getItem(key);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-};
-
-const writeSessionJson = (key, value) => {
-  try {
-    window.sessionStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore quota or restricted storage errors
-  }
-};
-
-const ensureChatsListCacheLoaded = () => {
-  if (chatsListMemoryCache) return chatsListMemoryCache;
-  const stored = readSessionJson(CHATS_LIST_CACHE_KEY);
-  if (stored && Array.isArray(stored.chats) && typeof stored.cachedAt === "number") {
-    chatsListMemoryCache = stored;
-  }
-  return chatsListMemoryCache;
-};
-
-const ensureChatDetailsCacheLoaded = () => {
-  if (chatDetailsMemoryCache) return chatDetailsMemoryCache;
-  chatDetailsMemoryCache = new Map();
-  const stored = readSessionJson(CHAT_DETAILS_CACHE_KEY);
-  if (stored && typeof stored === "object") {
-    const entries = Object.entries(stored)
-      .filter(([, val]) => val && Array.isArray(val.messages))
-      .sort((a, b) => (b[1].cachedAt || 0) - (a[1].cachedAt || 0))
-      .slice(0, MAX_CACHED_CONVERSATIONS);
-    for (const [chatId, value] of entries) {
-      chatDetailsMemoryCache.set(chatId, value);
+    for (const key of LEGACY_STORAGE_KEYS) {
+      window.sessionStorage.removeItem(key);
     }
+  } catch {
+    // Ignore storage errors
   }
-  return chatDetailsMemoryCache;
 };
 
-const persistChatDetailsCache = () => {
-  if (!chatDetailsMemoryCache) return;
+// Immediately clear any legacy persisted caches from previous versions
+purgeLegacySessionStorage();
+
+const pruneChatDetailsCache = () => {
+  if (chatDetailsMemoryCache.size <= MAX_CACHED_CONVERSATIONS) return;
   const ordered = Array.from(chatDetailsMemoryCache.entries())
     .sort((a, b) => (b[1].cachedAt || 0) - (a[1].cachedAt || 0))
     .slice(0, MAX_CACHED_CONVERSATIONS);
-
   chatDetailsMemoryCache = new Map(ordered);
-  const obj = {};
-  for (const [chatId, value] of ordered) {
-    obj[chatId] = value;
-  }
-  writeSessionJson(CHAT_DETAILS_CACHE_KEY, obj);
 };
 
 export const getCachedChatsList = () => {
-  const cache = ensureChatsListCacheLoaded();
-  return cache ? cache.chats : null;
+  return chatsListMemoryCache ? chatsListMemoryCache.chats : null;
 };
 
 export const isChatsListCacheFresh = () => {
-  const cache = ensureChatsListCacheLoaded();
-  if (!cache) return false;
-  return Date.now() - cache.cachedAt < LIST_FRESH_MS;
+  if (!chatsListMemoryCache) return false;
+  return Date.now() - chatsListMemoryCache.cachedAt < LIST_FRESH_MS;
 };
 
 export const setCachedChatsList = (chats) => {
@@ -82,13 +50,11 @@ export const setCachedChatsList = (chats) => {
     chats: Array.isArray(chats) ? chats : [],
     cachedAt: Date.now(),
   };
-  writeSessionJson(CHATS_LIST_CACHE_KEY, chatsListMemoryCache);
 };
 
 export const getCachedConversation = (chatId) => {
   if (!chatId) return null;
-  const map = ensureChatDetailsCacheLoaded();
-  return map.get(chatId) || null;
+  return chatDetailsMemoryCache.get(chatId) || null;
 };
 
 export const isConversationCacheFresh = (chatId) => {
@@ -99,34 +65,28 @@ export const isConversationCacheFresh = (chatId) => {
 
 export const setCachedConversation = (chatId, chat, documents, messages) => {
   if (!chatId) return;
-  const map = ensureChatDetailsCacheLoaded();
-  map.set(chatId, {
+  chatDetailsMemoryCache.set(chatId, {
     chat: chat || null,
     documents: Array.isArray(documents) ? documents : [],
     messages: Array.isArray(messages) ? messages : [],
     cachedAt: Date.now(),
   });
-  persistChatDetailsCache();
+  pruneChatDetailsCache();
 };
 
 export const updateCachedConversationChat = (chatId, patch) => {
   if (!chatId || !patch) return;
-  const map = ensureChatDetailsCacheLoaded();
-  const existing = map.get(chatId);
+  const existing = chatDetailsMemoryCache.get(chatId);
   if (!existing) return;
-  map.set(chatId, {
+  chatDetailsMemoryCache.set(chatId, {
     ...existing,
     chat: existing.chat ? { ...existing.chat, ...patch } : existing.chat,
   });
-  persistChatDetailsCache();
 };
 
 export const removeCachedConversation = (chatId) => {
   if (!chatId) return;
-  const map = ensureChatDetailsCacheLoaded();
-  if (map.delete(chatId)) {
-    persistChatDetailsCache();
-  }
+  chatDetailsMemoryCache.delete(chatId);
 };
 
 export const fetchConversationCached = (chatId, { force = false } = {}) => {
@@ -229,13 +189,5 @@ export const clearAllChatCache = () => {
   chatsListMemoryCache = null;
   chatDetailsMemoryCache = new Map();
   inFlightChats.clear();
-  try {
-    window.sessionStorage.removeItem(CHATS_LIST_CACHE_KEY);
-    window.sessionStorage.removeItem(CHAT_DETAILS_CACHE_KEY);
-    // Clean legacy v1 keys if present
-    window.sessionStorage.removeItem("rag_pdf_docs_cache_v1");
-    window.sessionStorage.removeItem("rag_pdf_chats_cache_v1");
-  } catch {
-    // Ignore storage errors
-  }
+  purgeLegacySessionStorage();
 };

@@ -1,17 +1,37 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import PasswordEyeIcon from "../components/PasswordEyeIcon.jsx";
-import { API_ENDPOINTS, apiFetch, clearAuthTokens, parseApiError } from "../config/api.js";
-import { clearAllChatCache } from "../utils/chatCache.js";
+import TurnstileWidget from "../components/TurnstileWidget.jsx";
+import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
+import { useAuth } from "../context/AuthContext.jsx";
+import {
+  EMAIL_MAX_LENGTH,
+  PASSWORD_MAX_LENGTH,
+  validateEmail,
+  validatePassword,
+} from "../utils/validation.js";
 
 const OTP_LENGTH = 6;
 const EMPTY_OTP = Array(OTP_LENGTH).fill("");
+const TURNSTILE_ENABLED = Boolean((import.meta.env.VITE_TURNSTILE_SITE_KEY || "").trim());
+
+const HONEYPOT_CONTAINER_STYLE = {
+  position: "absolute",
+  left: "-9999px",
+  width: "1px",
+  height: "1px",
+  overflow: "hidden",
+};
 
 const ForgotPassword = () => {
   const navigate = useNavigate();
+  const { clearUser } = useAuth();
 
   const [step, setStep] = useState("email"); // "email" | "otp" | "password" | "done"
   const [email, setEmail] = useState("");
+  const [website, setWebsite] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [otpDigits, setOtpDigits] = useState(EMPTY_OTP);
   const [resetToken, setResetToken] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -49,16 +69,23 @@ const ForgotPassword = () => {
     }
 
     try {
+      const payload = { email: targetEmail, website };
+      if (!isResend && turnstileToken) {
+        payload.turnstileToken = turnstileToken;
+      }
       const response = await apiFetch(API_ENDPOINTS.auth.forgotPassword, {
         method: "POST",
         skipAuthRefresh: true,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: targetEmail }),
+        body: JSON.stringify(payload),
       });
       const data = await response.json().catch(() => null);
 
       if (!response.ok) {
         setError(parseApiError(data, "Could not send verification code. Please try again."));
+        if (TURNSTILE_ENABLED) {
+          setTurnstileResetKey((prev) => prev + 1);
+        }
         return false;
       }
 
@@ -69,11 +96,15 @@ const ForgotPassword = () => {
       setExpiresMinutes(Number(data?.expires_in_minutes) || 10);
       setCooldownSeconds(Number(data?.resend_cooldown_seconds) || 60);
       setOtpDigits(EMPTY_OTP);
+      setTurnstileToken("");
       setStep("otp");
       window.setTimeout(() => otpInputRefs.current[0]?.focus(), 30);
       return true;
     } catch {
       setError("Could not reach the server. Please try again.");
+      if (TURNSTILE_ENABLED) {
+        setTurnstileResetKey((prev) => prev + 1);
+      }
       return false;
     } finally {
       setIsSubmitting(false);
@@ -85,8 +116,13 @@ const ForgotPassword = () => {
     event.preventDefault();
     if (isSubmitting) return;
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) {
-      setError("Please enter your account email address.");
+    const emailError = validateEmail(cleanEmail);
+    if (emailError) {
+      setError(emailError);
+      return;
+    }
+    if (TURNSTILE_ENABLED && !turnstileToken) {
+      setError("Please complete the verification check.");
       return;
     }
     setEmail(cleanEmail);
@@ -185,8 +221,9 @@ const ForgotPassword = () => {
     event.preventDefault();
     if (isSubmitting) return;
 
-    if (newPassword.length < 8) {
-      setError("Password must be at least 8 characters.");
+    const passwordError = validatePassword(newPassword);
+    if (passwordError) {
+      setError(passwordError);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -210,8 +247,7 @@ const ForgotPassword = () => {
         return;
       }
 
-      clearAuthTokens();
-      clearAllChatCache();
+      clearUser();
       setStep("done");
     } catch {
       setError("Could not reach the server. Please try again.");
@@ -250,11 +286,26 @@ const ForgotPassword = () => {
               </p>
 
               <form className="auth-form" onSubmit={handleEmailSubmit}>
+                <div style={HONEYPOT_CONTAINER_STYLE} aria-hidden="true">
+                  <label htmlFor="forgot-website">Website</label>
+                  <input
+                    id="forgot-website"
+                    type="text"
+                    name="website"
+                    value={website}
+                    onChange={(e) => setWebsite(e.target.value)}
+                    tabIndex={-1}
+                    autoComplete="off"
+                    aria-hidden="true"
+                  />
+                </div>
+
                 <label className="field-group">
                   <span>Email</span>
                   <input
                     type="email"
                     autoComplete="email"
+                    maxLength={EMAIL_MAX_LENGTH}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="you@example.com"
@@ -262,6 +313,8 @@ const ForgotPassword = () => {
                     required
                   />
                 </label>
+
+                <TurnstileWidget onToken={setTurnstileToken} resetKey={turnstileResetKey} />
 
                 {error && (
                   <p className="chat-error" role="alert">
@@ -342,6 +395,7 @@ const ForgotPassword = () => {
                     setError("");
                     setNotice("");
                     setOtpDigits(EMPTY_OTP);
+                    setTurnstileToken("");
                   }}
                 >
                   Change email
@@ -366,6 +420,7 @@ const ForgotPassword = () => {
                     <input
                       type={showPassword ? "text" : "password"}
                       autoComplete="new-password"
+                      maxLength={PASSWORD_MAX_LENGTH}
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="Enter a strong password"
@@ -389,6 +444,7 @@ const ForgotPassword = () => {
                   <input
                     type={showPassword ? "text" : "password"}
                     autoComplete="new-password"
+                    maxLength={PASSWORD_MAX_LENGTH}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Repeat your new password"

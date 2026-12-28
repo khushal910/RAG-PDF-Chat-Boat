@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { API_ENDPOINTS, apiFetch, parseApiError } from "../config/api.js";
+import { sanitizeDownloadFilename } from "../utils/urlSanitize.js";
 
 const PdfViewerModal = ({ chatId, pdf, onClose }) => {
   const [viewerState, setViewerState] = useState({
@@ -10,7 +11,9 @@ const PdfViewerModal = ({ chatId, pdf, onClose }) => {
 
   const pdfId = pdf?.pdf_id || "";
   const filename = pdf?.filename || "document.pdf";
-  const targetPage = Number(pdf?.page) > 0 ? Number(pdf.page) : 0;
+  const parsedPage = Number(pdf?.page);
+  const flooredPage = Number.isFinite(parsedPage) ? Math.floor(parsedPage) : 0;
+  const targetPage = Number.isInteger(flooredPage) && flooredPage > 0 ? flooredPage : 0;
   const requestKey = chatId && pdfId ? `${chatId}:${pdfId}` : "";
 
   const isLoading = Boolean(requestKey) && viewerState.key !== requestKey;
@@ -98,7 +101,7 @@ const PdfViewerModal = ({ chatId, pdf, onClose }) => {
     if (!blobUrl) return;
     const anchor = document.createElement("a");
     anchor.href = blobUrl;
-    anchor.download = filename;
+    anchor.download = sanitizeDownloadFilename(filename);
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -177,6 +180,7 @@ const PdfViewerModal = ({ chatId, pdf, onClose }) => {
               src={iframeSrc}
               title={filename}
               className="pdf-viewer-iframe"
+              referrerPolicy="no-referrer"
             />
           )}
         </div>

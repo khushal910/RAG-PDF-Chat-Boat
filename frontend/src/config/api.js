@@ -1,10 +1,37 @@
-const rawBaseUrl = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
-const rawUploadApi = (import.meta.env.VITE_UPLOAD_API || "").trim();
-const rawChatApi = (import.meta.env.VITE_CHAT_API || "").trim();
+const isLocalHostname = (hostname) =>
+  hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+
+const validateApiUrl = (rawUrl) => {
+  const trimmed = (rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return trimmed;
+    }
+    if (parsed.protocol === "http:" && (import.meta.env.DEV || isLocalHostname(parsed.hostname))) {
+      return trimmed;
+    }
+    if (import.meta.env.DEV) {
+      console.warn(`Blocked insecure non-HTTPS API URL: ${trimmed}`);
+    }
+    return "";
+  } catch {
+    if (import.meta.env.DEV) {
+      console.warn(`Blocked malformed API URL: ${trimmed}`);
+    }
+    return "";
+  }
+};
+
+const rawBaseUrl = validateApiUrl(import.meta.env.VITE_API_BASE_URL);
+const rawUploadApi = validateApiUrl(import.meta.env.VITE_UPLOAD_API);
+const rawChatApi = validateApiUrl(import.meta.env.VITE_CHAT_API);
 
 const deriveBaseFromLegacy = (legacyUrl) => {
   if (!legacyUrl) return "";
-  return legacyUrl.replace(/\/api\/(upload|chat)\/?$/i, "").replace(/\/+$/, "");
+  return validateApiUrl(legacyUrl.replace(/\/api\/(upload|chat)\/?$/i, ""));
 };
 
 const apiBaseUrl =
@@ -59,44 +86,36 @@ export const MAX_UPLOAD_SIZE_MB = 15;
 export const MAX_PDFS_PER_CHAT = 10;
 export const isApiConfigured = Boolean(apiBaseUrl || (rawUploadApi && rawChatApi));
 
-const REFRESH_STORAGE_KEY = "rag_pdf_refresh_token";
+const LEGACY_REFRESH_STORAGE_KEY = "rag_pdf_refresh_token";
 
-// Keep short-lived access token in memory; persist rotating 7-day refresh token as fallback
-// for browsers that block cross-site HttpOnly cookies between Vercel and Render.
+// Keep short-lived access token strictly in memory; rely on HttpOnly; Secure refresh cookies.
 let accessTokenMemory = null;
 let authExpiredHandler = null;
 let refreshPromise = null;
 
-export const getAccessToken = () => accessTokenMemory;
-
-export const getRefreshToken = () => {
+const removeLegacyRefreshToken = () => {
   try {
-    return window.localStorage.getItem(REFRESH_STORAGE_KEY) || null;
+    window.localStorage.removeItem(LEGACY_REFRESH_STORAGE_KEY);
   } catch {
-    return null;
+    // Ignore storage errors in restricted browsing modes
   }
 };
 
-export const setAuthTokens = (accessToken, refreshToken) => {
+// Actively remove any legacy refresh token persisted by older versions
+removeLegacyRefreshToken();
+
+export const getAccessToken = () => accessTokenMemory;
+
+export const setAuthTokens = (accessToken) => {
   if (typeof accessToken === "string" && accessToken.trim()) {
     accessTokenMemory = accessToken.trim();
   }
-  if (typeof refreshToken === "string" && refreshToken.trim()) {
-    try {
-      window.localStorage.setItem(REFRESH_STORAGE_KEY, refreshToken.trim());
-    } catch {
-      // Storage may be unavailable in restricted browsing modes
-    }
-  }
+  removeLegacyRefreshToken();
 };
 
 export const clearAuthTokens = () => {
   accessTokenMemory = null;
-  try {
-    window.localStorage.removeItem(REFRESH_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors on clear
-  }
+  removeLegacyRefreshToken();
 };
 
 export const setAuthExpiredHandler = (handler) => {
@@ -120,22 +139,13 @@ export const refreshSession = async () => {
     return { user: null, unauthorized: false };
   }
 
-  // Single-flight refresh prevents concurrent 401s from racing on rotating refresh tokens
+  // Single-flight refresh prevents concurrent 401s from racing on rotating refresh cookies
   if (!refreshPromise) {
-    const storedRefreshToken = getRefreshToken();
-    const headers = new Headers({ "X-Requested-With": "fetch" });
-    const fetchOptions = {
+    refreshPromise = fetch(API_ENDPOINTS.auth.refresh, {
       method: "POST",
       credentials: "include",
-      headers,
-    };
-
-    if (storedRefreshToken) {
-      headers.set("Content-Type", "application/json");
-      fetchOptions.body = JSON.stringify({ refresh_token: storedRefreshToken });
-    }
-
-    refreshPromise = fetch(API_ENDPOINTS.auth.refresh, fetchOptions)
+      headers: new Headers({ "X-Requested-With": "fetch" }),
+    })
       .then(async (response) => {
         if (response.status === 401) {
           clearAuthTokens();
@@ -148,7 +158,7 @@ export const refreshSession = async () => {
         if (!data?.user) {
           return { user: null, unauthorized: false };
         }
-        setAuthTokens(data.access_token, data.refresh_token);
+        setAuthTokens(data.access_token);
         return { user: data.user, unauthorized: false };
       })
       .catch(() => ({ user: null, unauthorized: false }))

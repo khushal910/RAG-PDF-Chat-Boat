@@ -19,6 +19,24 @@ const formatBytes = (bytes) => {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 };
 
+const hasPdfMagicBytes = async (file) => {
+  if (!file || file.size < 5 || typeof file.slice !== "function") {
+    return true;
+  }
+  try {
+    const header = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+    return (
+      header[0] === 0x25 &&
+      header[1] === 0x50 &&
+      header[2] === 0x44 &&
+      header[3] === 0x46 &&
+      header[4] === 0x2d
+    );
+  } catch {
+    return true;
+  }
+};
+
 const GetPdf = () => {
   const [pdfFiles, setPdfFiles] = useState([]);
   const [chatTitle, setChatTitle] = useState("");
@@ -53,7 +71,7 @@ const GetPdf = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [deleteTarget, deletingId, isMobileSidebarOpen]);
 
-  const appendFiles = (incomingList) => {
+  const appendFiles = async (incomingList) => {
     setError("");
     const incoming = Array.from(incomingList || []);
     if (!incoming.length) return;
@@ -73,6 +91,10 @@ const GetPdf = () => {
       }
       if (file.size > MAX_UPLOAD_SIZE_MB * 1024 * 1024) {
         problems.push(`${file.name} exceeds ${MAX_UPLOAD_SIZE_MB} MB.`);
+        continue;
+      }
+      if (!(await hasPdfMagicBytes(file))) {
+        problems.push(`${file.name} is not a valid PDF file.`);
         continue;
       }
       valid.push(file);
@@ -176,7 +198,9 @@ const GetPdf = () => {
         state: { pendingFiles: pdfFiles },
       });
     } catch (requestError) {
-      console.error(requestError);
+      if (import.meta.env.DEV) {
+        console.error(requestError);
+      }
       setError("Could not reach the backend server. Please try again.");
     } finally {
       setIsUploading(false);

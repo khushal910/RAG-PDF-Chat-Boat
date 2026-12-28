@@ -1,18 +1,26 @@
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { sanitizeLinkUrl } from "../utils/urlSanitize.js";
+
+const isEmptyListMarkerLine = (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (trimmed === "-" || trimmed === "*" || trimmed === "•") return true;
+  let idx = 0;
+  while (idx < trimmed.length && trimmed[idx] >= "0" && trimmed[idx] <= "9") {
+    idx += 1;
+  }
+  return idx > 0 && idx === trimmed.length - 1 && trimmed[idx] === ".";
+};
 
 const cleanMarkdown = (raw) => {
   if (!raw) return "";
-  return String(raw)
-    .replace(/\r\n/g, "\n")
-    .replace(/(?:\n\s*(?:[-*•]|\d+\.)\s*)+$/g, "")
-    .trim();
-};
-
-const isSafeHref = (href) => {
-  if (!href) return false;
-  return /^(https?:|mailto:)/i.test(href.trim());
+  const lines = String(raw).replace(/\r\n/g, "\n").split("\n");
+  while (lines.length > 0 && isEmptyListMarkerLine(lines[lines.length - 1])) {
+    lines.pop();
+  }
+  return lines.join("\n").trim();
 };
 
 const CodeBlock = ({ className, children }) => {
@@ -47,14 +55,20 @@ const CodeBlock = ({ className, children }) => {
 };
 
 const MARKDOWN_COMPONENTS = {
-  a: ({ href, children }) =>
-    isSafeHref(href) ? (
-      <a href={href} target="_blank" rel="noopener noreferrer">
+  a: ({ href, children }) => {
+    const safeHref = sanitizeLinkUrl(href);
+    return safeHref ? (
+      <a href={safeHref} target="_blank" rel="noopener noreferrer">
         {children}
       </a>
     ) : (
       <span>{children}</span>
-    ),
+    );
+  },
+  img: ({ alt }) => {
+    const label = typeof alt === "string" && alt.trim() ? alt.trim() : "external image";
+    return <span className="md-blocked-image">[Image blocked: {label}]</span>;
+  },
   table: ({ children }) => (
     <div className="md-table-wrap">
       <table>{children}</table>

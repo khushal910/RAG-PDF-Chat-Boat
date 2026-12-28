@@ -61,7 +61,9 @@ const useChats = () => {
       setCachedChatsList(list);
       return list;
     } catch (requestError) {
-      console.error("Failed to load chat history:", requestError);
+      if (import.meta.env.DEV) {
+        console.error("Failed to load chat history:", requestError);
+      }
       setHistoryError(requestError.message || "Could not load chat history.");
       return [];
     } finally {
@@ -101,7 +103,9 @@ const useChats = () => {
         setHistoryError("");
         cancelPreload = scheduleIdlePreload(list);
       } catch (requestError) {
-        console.error("Failed to load chat history:", requestError);
+        if (import.meta.env.DEV) {
+          console.error("Failed to load chat history:", requestError);
+        }
         if (!cancelled) {
           setHistoryError(requestError.message || "Could not load chat history.");
         }

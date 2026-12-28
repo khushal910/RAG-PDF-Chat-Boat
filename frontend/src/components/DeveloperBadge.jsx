@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { sanitizeHttpUrl, sanitizeImageUrl } from "../utils/urlSanitize.js";
 
 const DEVELOPER = {
   name: "Khushal Satani",
@@ -18,8 +19,9 @@ const DEVELOPER = {
 const Avatar = ({ size = "md" }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const className = size === "sm" ? "dev-avatar sm" : "dev-avatar md";
+  const safeAvatarUrl = sanitizeImageUrl(DEVELOPER.avatarUrl);
 
-  if (imgFailed) {
+  if (imgFailed || !safeAvatarUrl) {
     return (
       <span className={`${className} fallback`} aria-hidden="true">
         {DEVELOPER.initials}
@@ -29,7 +31,7 @@ const Avatar = ({ size = "md" }) => {
 
   return (
     <img
-      src={DEVELOPER.avatarUrl}
+      src={safeAvatarUrl}
       alt={DEVELOPER.name}
       className={className}
       loading="lazy"
@@ -133,7 +135,7 @@ const DeveloperBadge = () => {
               <span>Independent AI &amp; full-stack project</span>
             </div>
             <a
-              href={DEVELOPER.repoUrl}
+              href={sanitizeHttpUrl(DEVELOPER.repoUrl) || "#"}
               target="_blank"
               rel="noopener noreferrer"
               className="dev-source-pill"
@@ -158,7 +160,7 @@ const DeveloperBadge = () => {
 
             <div className="dev-profile-footer">
               <a
-                href={DEVELOPER.githubUrl}
+                href={sanitizeHttpUrl(DEVELOPER.githubUrl) || "#"}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="dev-social-link"
@@ -175,7 +177,7 @@ const DeveloperBadge = () => {
               </a>
 
               <a
-                href={DEVELOPER.portfolioUrl}
+                href={sanitizeHttpUrl(DEVELOPER.portfolioUrl) || "#"}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="dev-portfolio-link"

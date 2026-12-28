@@ -16,6 +16,24 @@ const formatBytes = (bytes) => {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 };
 
+const hasPdfMagicBytes = async (file) => {
+  if (!file || file.size < 5 || typeof file.slice !== "function") {
+    return true;
+  }
+  try {
+    const header = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+    return (
+      header[0] === 0x25 &&
+      header[1] === 0x50 &&
+      header[2] === 0x44 &&
+      header[3] === 0x46 &&
+      header[4] === 0x2d
+    );
+  } catch {
+    return true;
+  }
+};
+
 const buildMergedChat = (baseChat, docs) => {
   if (!baseChat) return null;
   return {
@@ -174,6 +192,14 @@ const ChatPdfsDrawer = ({
           filename: file.name,
           status: "error",
           error: `Exceeds ${MAX_UPLOAD_SIZE_MB} MB limit.`,
+        });
+        continue;
+      }
+      if (!(await hasPdfMagicBytes(file))) {
+        clientErrors.push({
+          filename: file.name,
+          status: "error",
+          error: "Invalid PDF header.",
         });
         continue;
       }

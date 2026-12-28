@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "../context/AuthContext.jsx";
+import { NAME_MAX_LENGTH, normalizeName, validateName } from "../utils/validation.js";
 
 const getInitials = (name, email) => {
   const source = (name || email || "U").trim();
@@ -27,8 +28,8 @@ const ProfileModal = ({ onClose, onSignedOut }) => {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
-  const trimmedName = name.trim().replace(/\s+/g, " ");
-  const hasChanges = trimmedName !== initialName.trim();
+  const trimmedName = normalizeName(name);
+  const hasChanges = trimmedName !== normalizeName(initialName);
   const memberSince = formatMemberSince(user?.created_at);
 
   useEffect(() => {
@@ -48,8 +49,9 @@ const ProfileModal = ({ onClose, onSignedOut }) => {
     setError("");
     setSuccess("");
 
-    if (trimmedName.length < 2 || trimmedName.length > 80) {
-      setError("Name must be between 2 and 80 characters.");
+    const nameError = validateName(name);
+    if (nameError) {
+      setError(nameError);
       return;
     }
 
@@ -132,7 +134,7 @@ const ProfileModal = ({ onClose, onSignedOut }) => {
               type="text"
               value={name}
               minLength={2}
-              maxLength={80}
+              maxLength={NAME_MAX_LENGTH}
               autoFocus
               disabled={isSaving || isSigningOut}
               placeholder="Your name"

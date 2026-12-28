@@ -1,17 +1,38 @@
 import { useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import PasswordEyeIcon from "../components/PasswordEyeIcon.jsx";
+import TurnstileWidget from "../components/TurnstileWidget.jsx";
 import { useAuth } from "../context/AuthContext.jsx";
+import { getSafeRedirectPath } from "../utils/urlSanitize.js";
+import {
+  EMAIL_MAX_LENGTH,
+  PASSWORD_MAX_LENGTH,
+  validateEmail,
+  validatePassword,
+} from "../utils/validation.js";
+
+const TURNSTILE_ENABLED = Boolean((import.meta.env.VITE_TURNSTILE_SITE_KEY || "").trim());
+
+const HONEYPOT_CONTAINER_STYLE = {
+  position: "absolute",
+  left: "-9999px",
+  width: "1px",
+  height: "1px",
+  overflow: "hidden",
+};
 
 const Login = () => {
   const { user, isCheckingAuth, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = location.state?.from || "/get-pdf";
+  const redirectTo = getSafeRedirectPath(location.state?.from);
   const passwordResetSuccess = Boolean(location.state?.passwordReset);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [website, setWebsite] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -25,18 +46,33 @@ const Login = () => {
     if (isSubmitting) return;
 
     const cleanEmail = email.trim();
-    if (!cleanEmail || !password) {
-      setError("Please enter both your email and password.");
+    const emailError = validateEmail(cleanEmail);
+    if (emailError) {
+      setError(emailError);
+      return;
+    }
+
+    const passwordError = validatePassword(password, 1, PASSWORD_MAX_LENGTH);
+    if (passwordError) {
+      setError(passwordError);
+      return;
+    }
+
+    if (TURNSTILE_ENABLED && !turnstileToken) {
+      setError("Please complete the verification check.");
       return;
     }
 
     setError("");
     setIsSubmitting(true);
     try {
-      await login(cleanEmail, password);
+      await login(cleanEmail, password, { website, turnstileToken });
       navigate(redirectTo, { replace: true });
     } catch (requestError) {
       setError(requestError.message || "Could not sign in.");
+      if (TURNSTILE_ENABLED) {
+        setTurnstileResetKey((prev) => prev + 1);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -69,11 +105,26 @@ const Login = () => {
           )}
 
           <form className="auth-form" onSubmit={handleSubmit}>
+            <div style={HONEYPOT_CONTAINER_STYLE} aria-hidden="true">
+              <label htmlFor="login-website">Website</label>
+              <input
+                id="login-website"
+                type="text"
+                name="website"
+                value={website}
+                onChange={(e) => setWebsite(e.target.value)}
+                tabIndex={-1}
+                autoComplete="off"
+                aria-hidden="true"
+              />
+            </div>
+
             <label className="field-group">
               <span>Email</span>
               <input
                 type="email"
                 autoComplete="email"
+                maxLength={EMAIL_MAX_LENGTH}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
@@ -88,6 +139,7 @@ const Login = () => {
                 <input
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
+                  maxLength={PASSWORD_MAX_LENGTH}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
@@ -110,6 +162,8 @@ const Login = () => {
                 </Link>
               </span>
             </label>
+
+            <TurnstileWidget onToken={setTurnstileToken} resetKey={turnstileResetKey} />
 
             {error && (
               <p className="chat-error" role="alert">
