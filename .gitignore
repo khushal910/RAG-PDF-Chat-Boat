@@ -1,5 +1,25 @@
 planning.txt
 .env
+.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Secrets, keys & certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+
+# Uploads, PDFs & temp files
+*.pdf
+uploads/
+tmp/
+temp/
+*.tmp
+
 # Logs
 logs
 *.log
@@ -19,14 +39,26 @@ dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+Thumbs.db
+desktop.ini
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
 
+# Python & test artifacts
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 .venv/
+venv/
+env/
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 chroma_db/
