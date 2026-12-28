@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from src.controller.auth_controller import (
     forgot_password_controller,
@@ -15,64 +15,138 @@ from src.controller.auth_controller import (
 from src.utils.auth_dep import get_current_user
 from src.utils.rate_limit import limiter
 from src.utils.security import require_csrf_header
+from src.utils.validation import (
+    normalize_and_validate_name,
+    validate_email_normalized,
+    validate_password_policy,
+)
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-class RegisterRequest(BaseModel):
+class _StrictAuthModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class RegisterRequest(_StrictAuthModel):
     name: str = Field(..., min_length=2, max_length=80)
-    email: EmailStr
+    email: EmailStr = Field(..., max_length=254)
     password: str = Field(..., min_length=8, max_length=128)
+    website: str = Field(default="", max_length=200)
+    turnstile_token: str = Field(default="", max_length=2048, alias="turnstileToken")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return normalize_and_validate_name(value)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return validate_email_normalized(value)
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password_policy(value, min_length=8, max_length=128)
 
 
-class LoginRequest(BaseModel):
-    email: EmailStr
+class LoginRequest(_StrictAuthModel):
+    email: EmailStr = Field(..., max_length=254)
     password: str = Field(..., min_length=1, max_length=128)
+    website: str = Field(default="", max_length=200)
+    turnstile_token: str = Field(default="", max_length=2048, alias="turnstileToken")
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return validate_email_normalized(value)
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password_policy(value, min_length=1, max_length=128)
 
 
-class RefreshTokenRequest(BaseModel):
+class RefreshTokenRequest(_StrictAuthModel):
     refresh_token: str | None = Field(default=None, max_length=256)
 
 
-class ForgotPasswordRequest(BaseModel):
-    email: EmailStr
+class ForgotPasswordRequest(_StrictAuthModel):
+    email: EmailStr = Field(..., max_length=254)
+    website: str = Field(default="", max_length=200)
+    turnstile_token: str = Field(default="", max_length=2048, alias="turnstileToken")
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return validate_email_normalized(value)
 
 
-class VerifyResetOtpRequest(BaseModel):
-    email: EmailStr
+class VerifyResetOtpRequest(_StrictAuthModel):
+    email: EmailStr = Field(..., max_length=254)
     otp: str = Field(..., pattern=r"^\d{6}$")
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return validate_email_normalized(value)
 
-class ResetPasswordRequest(BaseModel):
+
+class ResetPasswordRequest(_StrictAuthModel):
     reset_token: str = Field(..., min_length=16, max_length=256)
     new_password: str = Field(..., min_length=8, max_length=128)
 
+    @field_validator("new_password", mode="before")
+    @classmethod
+    def _validate_new_password(cls, value: str) -> str:
+        return validate_password_policy(value, min_length=8, max_length=128)
 
-class UpdateProfileRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+
+class UpdateProfileRequest(_StrictAuthModel):
     name: str = Field(..., min_length=2, max_length=80)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return normalize_and_validate_name(value)
 
 
 @auth_router.post("/register", status_code=201)
-@limiter.limit("10/hour")
+@limiter.limit("5/hour")
 def register(
     payload: RegisterRequest,
     request: Request,
     response: Response,
     _: None = Depends(require_csrf_header),
 ):
-    return register_controller(request, response, payload.name, str(payload.email), payload.password)
+    return register_controller(
+        request,
+        response,
+        payload.name,
+        str(payload.email),
+        payload.password,
+        website=payload.website,
+        turnstile_token=payload.turnstile_token,
+    )
 
 
 @auth_router.post("/login")
-@limiter.limit("15/minute")
+@limiter.limit("10/minute")
 def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
     _: None = Depends(require_csrf_header),
 ):
-    return login_controller(request, response, str(payload.email), payload.password)
+    return login_controller(
+        request,
+        response,
+        str(payload.email),
+        payload.password,
+        website=payload.website,
+        turnstile_token=payload.turnstile_token,
+    )
 
 
 @auth_router.post("/refresh")
@@ -111,18 +185,23 @@ def logout_all(
 
 
 @auth_router.post("/forgot-password")
-@limiter.limit("5/minute;15/hour")
+@limiter.limit("5/hour")
 def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
     response: Response,
     _: None = Depends(require_csrf_header),
 ):
-    return forgot_password_controller(request, str(payload.email))
+    return forgot_password_controller(
+        request,
+        str(payload.email),
+        website=payload.website,
+        turnstile_token=payload.turnstile_token,
+    )
 
 
 @auth_router.post("/verify-reset-otp")
-@limiter.limit("10/minute;30/hour")
+@limiter.limit("10/15minutes")
 def verify_reset_otp(
     payload: VerifyResetOtpRequest,
     request: Request,
@@ -133,7 +212,7 @@ def verify_reset_otp(
 
 
 @auth_router.post("/reset-password")
-@limiter.limit("10/minute;20/hour")
+@limiter.limit("5/15minutes")
 def reset_password(
     payload: ResetPasswordRequest,
     request: Request,

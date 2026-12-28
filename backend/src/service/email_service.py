@@ -10,10 +10,12 @@ from src.config import (
     EMAIL_TIMEOUT_SECONDS,
     OTP_EXPIRE_MINUTES,
 )
+from src.utils.validation import sanitize_header_text
 
 logger = logging.getLogger(__name__)
 
 _BREVO_SEND_URL = "https://api.brevo.com/v3/smtp/email"
+_GENERIC_EMAIL_ERROR = "Email service is temporarily unavailable."
 
 
 class EmailServiceError(Exception):
@@ -27,20 +29,24 @@ class EmailServiceError(Exception):
 
 def send_password_reset_otp_email(to_email: str, to_name: str, otp_code: str) -> None:
     if not BREVO_API_KEY or not BREVO_SENDER_EMAIL:
-        raise RuntimeError(
-            "BREVO_API_KEY and BREVO_SENDER_EMAIL must be configured to send OTP emails."
-        )
+        raise RuntimeError("Email service is not configured.")
 
-    safe_name = html.escape((to_name or "there").strip())
-    safe_otp = html.escape(otp_code)
-    subject = f"{otp_code} is your password reset code"
+    clean_sender_name = sanitize_header_text(BREVO_SENDER_NAME) or "RAG PDF Chat"
+    clean_to_name = sanitize_header_text(to_name) or "there"
+    clean_to_email = sanitize_header_text(to_email)
+    clean_otp = sanitize_header_text(otp_code)
+    subject = sanitize_header_text(f"{clean_otp} is your password reset code")
+
+    safe_sender = html.escape(clean_sender_name, quote=True)
+    safe_name = html.escape(clean_to_name, quote=True)
+    safe_otp = html.escape(clean_otp, quote=True)
 
     text_content = (
-        f"Hi {to_name or 'there'},\n\n"
-        f"Your password reset verification code is: {otp_code}\n\n"
+        f"Hi {clean_to_name},\n\n"
+        f"Your password reset verification code is: {clean_otp}\n\n"
         f"This code expires in {OTP_EXPIRE_MINUTES} minutes. Do not share it with anyone.\n"
         "If you did not request a password reset, you can safely ignore this email.\n\n"
-        f"— {BREVO_SENDER_NAME}"
+        f"— {clean_sender_name}"
     )
 
     html_content = f"""\
@@ -50,7 +56,7 @@ def send_password_reset_otp_email(to_email: str, to_name: str, otp_code: str) ->
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #dde5ee;border-radius:12px;overflow:hidden;">
       <tr>
         <td style="padding:24px 28px;border-bottom:1px solid #eef2f6;">
-          <strong style="font-size:16px;color:#0f766e;">{html.escape(BREVO_SENDER_NAME)}</strong>
+          <strong style="font-size:16px;color:#0f766e;">{safe_sender}</strong>
         </td>
       </tr>
       <tr>
@@ -75,53 +81,40 @@ def send_password_reset_otp_email(to_email: str, to_name: str, otp_code: str) ->
 </html>"""
 
     payload = {
-        "sender": {"name": BREVO_SENDER_NAME, "email": BREVO_SENDER_EMAIL},
-        "to": [{"email": to_email, "name": to_name or to_email}],
+        "sender": {"name": clean_sender_name, "email": BREVO_SENDER_EMAIL},
+        "to": [{"email": clean_to_email, "name": clean_to_name}],
         "subject": subject,
         "textContent": text_content,
         "htmlContent": html_content,
     }
 
     try:
-        response = httpx.post(
-            _BREVO_SEND_URL,
-            headers={
-                "api-key": BREVO_API_KEY,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json=payload,
+        with httpx.Client(
             timeout=httpx.Timeout(EMAIL_TIMEOUT_SECONDS, connect=8.0),
-        )
+            follow_redirects=False,
+        ) as client:
+            response = client.post(
+                _BREVO_SEND_URL,
+                headers={
+                    "api-key": BREVO_API_KEY,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json=payload,
+            )
     except httpx.TimeoutException as exc:
         logger.warning("Brevo email request timed out.")
-        raise EmailServiceError(504, "Email service timed out. Please try again.") from exc
+        raise EmailServiceError(504, _GENERIC_EMAIL_ERROR) from exc
     except httpx.HTTPError as exc:
         logger.error("Brevo email transport error: %s", type(exc).__name__)
-        raise EmailServiceError(502, "Could not reach email service. Please try again.") from exc
+        raise EmailServiceError(502, _GENERIC_EMAIL_ERROR) from exc
 
     if response.status_code in {200, 201, 202}:
         return
 
-    summary = ""
-    try:
-        data = response.json()
-        if isinstance(data, dict):
-            summary = str(data.get("message") or data.get("code") or "")[:200]
-    except Exception:
-        summary = (response.text or "")[:200]
-
     # Never log API key, recipient OTP, or full email body
-    logger.error("Brevo email HTTP %s: %s", response.status_code, summary)
+    logger.error("Brevo email HTTP %s", response.status_code)
 
-    if response.status_code in {401, 403}:
-        raise EmailServiceError(
-            502,
-            "Email service authentication failed. Please check BREVO_API_KEY and verified sender.",
-        )
     if response.status_code == 429:
-        raise EmailServiceError(
-            429,
-            "Email rate limit reached. Please try again in a few minutes.",
-        )
-    raise EmailServiceError(502, "Failed to send verification email. Please try again.")
+        raise EmailServiceError(429, _GENERIC_EMAIL_ERROR)
+    raise EmailServiceError(502, _GENERIC_EMAIL_ERROR)

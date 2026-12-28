@@ -1,7 +1,21 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, Response, UploadFile, status
-from pydantic import BaseModel, Field
+from typing import Annotated
 
-from src.config import MAX_MESSAGE_LENGTH, MAX_PDFS_PER_CHAT
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.config import MAX_MESSAGE_LENGTH, MAX_PDFS_PER_CHAT, MAX_REQUEST_FORM_TITLE_LENGTH
 from src.controller.chat_controller import chat_controller
 from src.controller.chats_controller import (
     attach_existing_pdfs_controller,
@@ -27,10 +41,24 @@ from src.controller.upload_controller import upload_pdf_controller
 from src.utils.auth_dep import get_current_user
 from src.utils.rate_limit import limiter
 from src.utils.security import require_csrf_header
-
-UUID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+from src.utils.validation import UUID_PATTERN, strip_control_chars, validate_safe_filename
 
 router = APIRouter()
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _clean_title(value: str, *, allow_empty: bool = True) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Title must be a valid string.")
+    if "\x00" in value:
+        raise ValueError("Title contains invalid characters.")
+    cleaned = " ".join(strip_control_chars(value, keep_newlines=False).split()).strip()
+    if not allow_empty and not cleaned:
+        raise ValueError("Title cannot be empty.")
+    return cleaned[:MAX_REQUEST_FORM_TITLE_LENGTH]
 
 
 @router.post("/upload")
@@ -51,17 +79,36 @@ def create_chat_with_uploads(
     request: Request,
     response: Response,
     files: list[UploadFile] = File(...),
-    title: str = Form(default=""),
+    title: str = Form(default="", max_length=MAX_REQUEST_FORM_TITLE_LENGTH),
     current_user: dict = Depends(get_current_user),
     _: None = Depends(require_csrf_header),
 ):
-    return upload_multiple_pdfs_new_chat_controller(files, current_user, title=title)
+    try:
+        clean_title = _clean_title(title, allow_empty=True)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return upload_multiple_pdfs_new_chat_controller(files, current_user, title=clean_title)
 
 
-class ChatRequest(BaseModel):
+class ChatRequest(_StrictModel):
     message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH)
     chat_id: str | None = Field(default=None, pattern=UUID_PATTERN)
     pdf_id: str | None = Field(default=None, pattern=UUID_PATTERN)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def _validate_message(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Message must be a valid string.")
+        if "\x00" in value:
+            raise ValueError("Message contains invalid characters.")
+        cleaned = strip_control_chars(value, keep_newlines=True).strip()
+        if not cleaned:
+            raise ValueError("Message cannot be empty.")
+        return cleaned
 
 
 @router.post("/chat")
@@ -84,12 +131,22 @@ def chat_with_pdf(
 
 # ---------- Strictly Isolated Per-Chat Multi-PDF Routes ----------
 
-class CreateChatRequest(BaseModel):
-    title: str = Field(default="", max_length=160)
+class CreateChatRequest(_StrictModel):
+    title: str = Field(default="", max_length=MAX_REQUEST_FORM_TITLE_LENGTH)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _clean_title(value, allow_empty=True)
 
 
-class RenameChatRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=160)
+class RenameChatRequest(_StrictModel):
+    title: str = Field(..., min_length=1, max_length=MAX_REQUEST_FORM_TITLE_LENGTH)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _clean_title(value, allow_empty=False)
 
 
 @router.get("/chats")
@@ -165,8 +222,12 @@ def upload_pdfs_to_chat_route(
     return upload_pdfs_to_chat_controller(chat_id, files, current_user)
 
 
-class AttachPdfsRequest(BaseModel):
-    pdf_ids: list[str] = Field(..., min_length=1, max_length=MAX_PDFS_PER_CHAT)
+class AttachPdfsRequest(_StrictModel):
+    pdf_ids: list[Annotated[str, Field(pattern=UUID_PATTERN)]] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PDFS_PER_CHAT,
+    )
 
 
 @router.get("/chats/{chat_id}/available-pdfs")
@@ -222,8 +283,13 @@ def delete_pdf_from_chat_route(
 
 # ---------- Per-Chat PDF Endpoints (cross-chat listing blocked) ----------
 
-class RenamePdfRequest(BaseModel):
+class RenamePdfRequest(_StrictModel):
     filename: str = Field(..., min_length=1, max_length=160)
+
+    @field_validator("filename", mode="before")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        return validate_safe_filename(value)
 
 
 @router.get("/pdfs")

@@ -32,13 +32,13 @@ def get_current_user(request: Request) -> dict[str, Any]:
     try:
         session = get_session_by_id(session_id)
     except RuntimeError as exc:
-        logger.error("Auth dependency config error: %s", exc)
+        logger.error("Auth dependency config error: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Authentication service is misconfigured.",
         ) from exc
     except PyMongoError as exc:
-        logger.error("Auth dependency DB error: %s", exc)
+        logger.error("Auth dependency DB error: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database is temporarily unavailable.",
@@ -63,7 +63,7 @@ def get_current_user(request: Request) -> dict[str, Any]:
     try:
         user = get_user_by_id(user_id)
     except PyMongoError as exc:
-        logger.error("Auth user lookup DB error: %s", exc)
+        logger.error("Auth user lookup DB error: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database is temporarily unavailable.",
@@ -75,6 +75,7 @@ def get_current_user(request: Request) -> dict[str, Any]:
             detail="User account not found.",
         )
 
+    request.state.user_id = user_id
     return {**user, "session_id": session_id}
 
 
