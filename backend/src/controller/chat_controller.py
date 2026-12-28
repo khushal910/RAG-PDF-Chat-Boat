@@ -3,7 +3,7 @@ import logging
 from fastapi import HTTPException, status
 from pymongo.errors import PyMongoError
 
-from src.config import CHAT_HISTORY_LIMIT
+from src.config import CHAT_HISTORY_LIMIT, MAX_MESSAGE_LENGTH
 from src.service.ai_service import AIServiceError, generate_ai_response
 from src.service.vector_service import search_similar_chunks_across_pdfs
 from src.utils.embedding import EmbeddingServiceError, create_query_embedding
@@ -42,8 +42,17 @@ def chat_controller(chat_id: str, message: str, current_user: dict) -> dict:
     clean_message = (message or "").strip()
     clean_chat_id = (chat_id or "").strip()
 
+    if not clean_chat_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chat ID is required.")
+
     if not clean_message:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message cannot be empty.")
+
+    if len(clean_message) > MAX_MESSAGE_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Message exceeds the {MAX_MESSAGE_LENGTH}-character limit.",
+        )
 
     try:
         chat, attached_docs = get_chat(clean_chat_id, user_id)

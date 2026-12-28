@@ -127,7 +127,7 @@ def _search_with_cosine_fallback(
     pdf_ids: list[str],
     user_id: str,
     candidate_limit: int,
-    chat_id: str | None = None,
+    chat_id: str,
 ) -> list[dict[str, Any]]:
     db = get_db()
     query_filter: dict[str, Any] = (
@@ -135,12 +135,10 @@ def _search_with_cosine_fallback(
         if len(pdf_ids) == 1
         else {"pdf_id": {"$in": pdf_ids}, "user_id": user_id}
     )
-    if chat_id:
-        query_filter["$or"] = [
-            {"chat_ids": chat_id},
-            {"chat_id": chat_id},
-            {"chat_id": {"$exists": False}},
-        ]
+    query_filter["$or"] = [
+        {"chat_ids": chat_id},
+        {"chat_id": chat_id},
+    ]
     docs = (
         db["chunks"]
         .find(
@@ -193,19 +191,22 @@ def search_similar_chunks_across_pdfs(
     global _fallback_logged
 
     unique_ids = list(dict.fromkeys([pid for pid in pdf_ids if pid]))
-    if not unique_ids:
+    clean_chat_id = (chat_id or "").strip()
+    if not unique_ids or not clean_chat_id:
         return []
     allowed_pdf_set = set(unique_ids)
 
     effective_top_k = _dynamic_top_k(len(unique_ids), top_k)
     candidate_limit = effective_top_k * (2 if len(unique_ids) > 1 else 1)
 
+    atlas_succeeded = False
     results: list[dict[str, Any]] = []
     if USE_ATLAS_VECTOR_SEARCH:
         try:
             results = _search_with_atlas_vector_search(
                 query_embedding, unique_ids, user_id, candidate_limit
             )
+            atlas_succeeded = True
         except PyMongoError as exc:
             if not _fallback_logged:
                 logger.warning(
@@ -214,19 +215,17 @@ def search_similar_chunks_across_pdfs(
                 )
                 _fallback_logged = True
 
-    if not results:
+    if not atlas_succeeded:
         results = _search_with_cosine_fallback(
-            query_embedding, unique_ids, user_id, candidate_limit, chat_id=chat_id
+            query_embedding, unique_ids, user_id, candidate_limit, chat_id=clean_chat_id
         )
 
     # Defense-in-depth: strictly enforce both pdf_id membership and chat_ids membership
     def _belongs_to_chat(item: dict[str, Any]) -> bool:
-        if not chat_id:
-            return True
         cids = item.get("chat_ids")
-        if isinstance(cids, list) and chat_id in cids:
+        if isinstance(cids, list) and clean_chat_id in cids:
             return True
-        return item.get("chat_id") in {None, chat_id}
+        return item.get("chat_id") == clean_chat_id
 
     results = [
         item
@@ -246,11 +245,14 @@ def search_similar_chunks(
     user_id: str,
     top_k: int = TOP_K_CHUNKS,
     min_score: float = MIN_SIMILARITY_SCORE,
+    chat_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    scoped_chat_id = (chat_id or pdf_id or "").strip()
     return search_similar_chunks_across_pdfs(
         query_embedding=query_embedding,
         pdf_ids=[pdf_id],
         user_id=user_id,
         top_k=top_k,
         min_score=min_score,
+        chat_id=scoped_chat_id,
     )

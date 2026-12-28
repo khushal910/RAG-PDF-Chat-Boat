@@ -14,15 +14,22 @@ from src.utils.mongo_db import (
 )
 
 logger = logging.getLogger(__name__)
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
+_DEFAULT_DETAIL_MESSAGE_LIMIT = 200
 
 
 def _sanitize_title(raw_title: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", (raw_title or "").strip())
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", (raw_title or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Document name cannot be empty.",
+        )
+    if _INVALID_FILENAME_CHARS_RE.search(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Document name cannot contain < > : " / \\ | ? * characters.',
         )
     return cleaned[:160]
 
@@ -56,7 +63,7 @@ def get_pdf_detail_controller(pdf_id: str, current_user: dict) -> dict:
         document = get_document(pdf_id, user_id)
         if not document:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF not found.")
-        messages = get_messages(pdf_id, user_id)
+        messages = get_messages(pdf_id, user_id, limit=_DEFAULT_DETAIL_MESSAGE_LIMIT)
     except HTTPException:
         raise
     except PyMongoError as exc:

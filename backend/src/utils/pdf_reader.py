@@ -7,6 +7,8 @@ from pypdf.errors import PdfReadError
 from src.config import MAX_PDF_PAGES
 
 PDF_MAGIC_BYTES = b"%PDF-"
+MAX_PAGE_CHARS = 50_000
+MAX_TOTAL_PDF_CHARS = 500_000
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -41,13 +43,28 @@ def extract_pages_from_pdf(file_bytes: bytes) -> tuple[list[tuple[int, str]], in
         raise ValueError(f"PDF exceeds the {MAX_PDF_PAGES}-page limit.")
 
     pages: list[tuple[int, str]] = []
+    total_chars = 0
     for page_index, page in enumerate(pdf.pages, start=1):
         try:
             raw_text = page.extract_text() or ""
         except Exception:
             raw_text = ""
+        if len(raw_text) > MAX_PAGE_CHARS * 2:
+            raise ValueError(
+                f"Page {page_index} exceeds the maximum allowed text size ({MAX_PAGE_CHARS:,} characters)."
+            )
         cleaned = _clean_page_text(raw_text)
-        if cleaned:
-            pages.append((page_index, cleaned))
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_PAGE_CHARS:
+            raise ValueError(
+                f"Page {page_index} exceeds the maximum allowed text size ({MAX_PAGE_CHARS:,} characters)."
+            )
+        total_chars += len(cleaned)
+        if total_chars > MAX_TOTAL_PDF_CHARS:
+            raise ValueError(
+                f"PDF text exceeds the maximum allowed size ({MAX_TOTAL_PDF_CHARS:,} characters)."
+            )
+        pages.append((page_index, cleaned))
 
     return pages, page_count

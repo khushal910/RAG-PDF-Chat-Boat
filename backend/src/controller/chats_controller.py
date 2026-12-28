@@ -23,6 +23,12 @@ from src.utils.mongo_db import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_DETAIL_MESSAGE_LIMIT = 200
+_LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _log_safe(value: str | None) -> str:
+    return _LOG_CTRL_RE.sub(" ", str(value or ""))[:200]
 
 
 def _sanitize_title(raw_title: str) -> str:
@@ -74,7 +80,7 @@ def get_chat_detail_controller(chat_id: str, current_user: dict) -> dict:
         chat, attached_docs = get_chat(chat_id, user_id)
         if not chat:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found.")
-        messages = get_chat_messages(chat_id, user_id)
+        messages = get_chat_messages(chat_id, user_id, limit=_DEFAULT_DETAIL_MESSAGE_LIMIT)
     except HTTPException:
         raise
     except PyMongoError as exc:
@@ -139,6 +145,12 @@ def upload_pdfs_to_chat_controller(
             detail="Please select at least one PDF file.",
         )
 
+    if len(files) > MAX_PDFS_PER_CHAT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"You can upload at most {MAX_PDFS_PER_CHAT} PDFs at a time.",
+        )
+
     try:
         chat, current_docs = get_chat(chat_id, user_id)
     except PyMongoError as exc:
@@ -196,7 +208,7 @@ def upload_pdfs_to_chat_controller(
                 }
             )
         except Exception as exc:
-            logger.error("Unexpected error uploading %s: %s", filename, exc)
+            logger.error("Unexpected error uploading %s: %s", _log_safe(filename), exc)
             results.append(
                 {
                     "filename": filename,
@@ -236,10 +248,33 @@ def upload_multiple_pdfs_new_chat_controller(
     if len(files) > MAX_PDFS_PER_CHAT:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"You can upload at most {MAX_PDFS_PER_CHAT} PDFs at a time.",
+        )
+
+    if len(files) > MAX_PDFS_PER_CHAT:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"You can upload at most {MAX_PDFS_PER_CHAT} PDFs into a single chat.",
         )
 
+    explicit_title = _sanitize_title(title) if (title or "").strip() else ""
     chat_id = str(uuid.uuid4())
+
+    # Create the chat record BEFORE processing files so deduplicated PDFs link chat_ids[] properly
+    try:
+        create_chat(
+            chat_id=chat_id,
+            user_id=user_id,
+            title=explicit_title or "New PDF Chat",
+            pdf_ids=[],
+        )
+    except PyMongoError as exc:
+        logger.error("Create multi-PDF chat init DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not initialize chat.",
+        ) from exc
+
     uploaded_docs: list[dict] = []
     results: list[dict] = []
 
@@ -261,34 +296,45 @@ def upload_multiple_pdfs_new_chat_controller(
         except HTTPException as exc:
             results.append({"filename": filename, "status": "error", "error": str(exc.detail)})
         except Exception as exc:
-            logger.error("Unexpected error uploading %s: %s", filename, exc)
+            logger.error("Unexpected error uploading %s: %s", _log_safe(filename), exc)
             results.append({"filename": filename, "status": "error", "error": "Could not process this PDF."})
 
     if not uploaded_docs:
+        try:
+            delete_chat(chat_id, user_id)
+        except Exception as cleanup_exc:
+            logger.warning("Rollback delete_chat failed for %s: %s", chat_id, cleanup_exc)
         first_error = results[0].get("error") if results else "No PDFs could be uploaded."
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=first_error)
 
-    clean_title = (title or "").strip()
-    if not clean_title:
+    final_title = explicit_title
+    if not final_title:
         if len(uploaded_docs) == 1:
-            clean_title = uploaded_docs[0].get("filename", "Untitled.pdf")
+            raw_auto_title = uploaded_docs[0].get("filename", "Untitled.pdf")
         else:
-            clean_title = f"{uploaded_docs[0].get('filename', 'PDF')} + {len(uploaded_docs) - 1} more"
+            raw_auto_title = f"{uploaded_docs[0].get('filename', 'PDF')} + {len(uploaded_docs) - 1} more"
+        cleaned_auto = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_auto_title).strip()
+        final_title = (re.sub(r"\s+", " ", cleaned_auto).strip() or "New PDF Chat")[:160]
 
     try:
-        chat = create_chat(
-            chat_id=chat_id,
-            user_id=user_id,
-            title=clean_title[:160],
-            pdf_ids=[d["pdf_id"] for d in uploaded_docs],
+        chat, attached_docs = add_pdf_ids_to_chat(
+            chat_id, user_id, [d["pdf_id"] for d in uploaded_docs]
         )
-        chat, attached_docs = get_chat(chat["chat_id"], user_id)
+        renamed = rename_chat(chat_id, user_id, final_title)
+        if renamed:
+            chat = renamed
     except PyMongoError as exc:
-        logger.error("Create multi-PDF chat DB error: %s", exc)
+        logger.error("Finalize multi-PDF chat DB error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="PDFs saved, but could not create chat.",
+            detail="PDFs saved, but could not finalize chat.",
         ) from exc
+
+    if not chat:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="PDFs saved, but could not load chat.",
+        )
 
     return {
         "chat_id": chat["chat_id"],
@@ -405,7 +451,7 @@ def get_pdf_file_controller(chat_id: str, pdf_id: str, current_user: dict) -> St
         )
 
     ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "document.pdf"
-    encoded_name = quote(filename)
+    encoded_name = quote(filename, safe="")
 
     def _iter_chunks():
         try:
@@ -419,6 +465,7 @@ def get_pdf_file_controller(chat_id: str, pdf_id: str, current_user: dict) -> St
 
     headers = {
         "Content-Disposition": f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+        "Content-Security-Policy": "sandbox",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, max-age=300",
     }

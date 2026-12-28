@@ -4,6 +4,8 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from src.config import MAX_CHUNKS_PER_PDF
 
+MAX_PAGE_CHARS = 50_000
+
 _splitter = RecursiveCharacterTextSplitter(
     chunk_size=900,
     chunk_overlap=150,
@@ -16,6 +18,10 @@ def chunk_pages(pages: list[tuple[int, str]]) -> list[dict[str, Any]]:
     chunk_index = 0
 
     for page_number, page_text in pages:
+        if len(page_text) > MAX_PAGE_CHARS:
+            raise ValueError(
+                f"Page {page_number} exceeds the maximum allowed text size ({MAX_PAGE_CHARS:,} characters)."
+            )
         for chunk in _splitter.split_text(page_text):
             text = chunk.strip()
             if not text:

@@ -13,9 +13,11 @@ from src.utils.embedding import EmbeddingServiceError, create_embeddings
 from src.utils.mongo_db import (
     add_pdf_ids_to_chat,
     create_chat,
+    delete_chat,
     delete_gridfs_by_id,
     find_document_by_hash,
     get_user_storage_usage,
+    rename_chat,
     store_document_and_chunks,
     store_pdf_file_gridfs,
 )
@@ -25,6 +27,20 @@ from src.utils.text_chunker import chunk_pages
 logger = logging.getLogger(__name__)
 _READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _FILENAME_CLEAN_RE = re.compile(r"[\x00-\x1f\x7f<>:\"/\\|?*]+")
+_LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_BLOCKED_MIME_TYPES = {
+    "image/svg+xml",
+    "text/html",
+    "application/xhtml+xml",
+    "application/javascript",
+    "text/javascript",
+    "text/xml",
+    "application/xml",
+}
+
+
+def _log_safe(value: str | None) -> str:
+    return _LOG_CTRL_RE.sub(" ", str(value or ""))[:200]
 
 
 def _sanitize_filename(raw_name: str | None) -> str:
@@ -35,6 +51,22 @@ def _sanitize_filename(raw_name: str | None) -> str:
     if not cleaned.lower().endswith(".pdf"):
         cleaned = f"{cleaned}.pdf"
     return cleaned[:200]
+
+
+def _validate_upload_metadata(file: UploadFile) -> None:
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if content_type in _BLOCKED_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only valid PDF files are supported.",
+        )
+    if file.filename:
+        suffix = Path(file.filename).suffix.lower()
+        if suffix and suffix != ".pdf":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only .pdf files are supported.",
+            )
 
 
 def _read_upload_streaming(file: UploadFile, max_bytes: int) -> bytes:
@@ -70,15 +102,18 @@ def _read_upload_streaming(file: UploadFile, max_bytes: int) -> bytes:
 
 def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> dict:
     """Validates, deduplicates within this chat only, parses, embeds, and stores a single PDF."""
+    _validate_upload_metadata(file)
     max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
     file_bytes = _read_upload_streaming(file, max_bytes)
+    file_size = len(file_bytes)
     content_hash = hashlib.sha256(file_bytes).hexdigest()
 
     # Check deduplication across this user's PDFs so existing embeddings are reused (no re-embedding!)
     try:
         existing_doc = find_document_by_hash(user_id, content_hash)
         if existing_doc:
-            # Link this chat_id into the existing PDF's chat_ids[] if the chat already exists
+            del file_bytes
+            # Link this chat_id into the existing PDF's chat_ids[]
             add_pdf_ids_to_chat(chat_id, user_id, [existing_doc["pdf_id"]])
             return {
                 "message": "Reused existing PDF embeddings in this chat.",
@@ -93,7 +128,7 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"You have reached the maximum of {MAX_PDFS_PER_USER} PDFs. Delete an old PDF to upload a new one.",
             )
-        if total_bytes + len(file_bytes) > MAX_USER_STORAGE_MB * 1024 * 1024:
+        if total_bytes + file_size > MAX_USER_STORAGE_MB * 1024 * 1024:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Storage quota ({MAX_USER_STORAGE_MB} MB) exceeded. Delete unused PDFs first.",
@@ -151,8 +186,10 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
                     pass
                 raise
             gridfs_id = gridfs_future.result()
+        # Raw PDF bytes are persisted in GridFS; drop reference early to lower peak RAM usage
+        del file_bytes
     except RuntimeError as exc:
-        logger.error("Embedding config error: %s", exc)
+        logger.error("Embedding config error (%s): %s", _log_safe(safe_filename), exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="AI embedding service is misconfigured.",
@@ -163,13 +200,13 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             detail=exc.detail,
         ) from exc
     except PyMongoError as exc:
-        logger.error("GridFS upload error: %s", exc)
+        logger.error("GridFS upload error (%s): %s", _log_safe(safe_filename), exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database error while saving PDF file. Please try again.",
         ) from exc
     except Exception as exc:
-        logger.error("Embedding generation error: %s", exc)
+        logger.error("Embedding generation error (%s): %s", _log_safe(safe_filename), exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to process document embeddings. Please try again.",
@@ -180,7 +217,7 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
             user_id=user_id,
             pdf_id=pdf_id,
             filename=safe_filename,
-            size_bytes=len(file_bytes),
+            size_bytes=file_size,
             page_count=page_count,
             content_hash=content_hash,
             chunk_records=chunk_records,
@@ -190,10 +227,17 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
         )
     except PyMongoError as exc:
         delete_gridfs_by_id(gridfs_id)
-        logger.error("Upload DB store error: %s", exc)
+        logger.error("Upload DB store error (%s): %s", _log_safe(safe_filename), exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database error while saving PDF. Please try again.",
+        ) from exc
+    except Exception as exc:
+        delete_gridfs_by_id(gridfs_id)
+        logger.error("Upload store error (%s): %s", _log_safe(safe_filename), exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save PDF. Please try again.",
         ) from exc
 
     return {
@@ -207,23 +251,50 @@ def process_single_pdf_upload(file: UploadFile, user_id: str, chat_id: str) -> d
 def upload_pdf_controller(file: UploadFile, current_user: dict) -> dict:
     user_id = current_user["user_id"]
     new_chat_id = str(uuid.uuid4())
-    result = process_single_pdf_upload(file, user_id, chat_id=new_chat_id)
+
+    # Create the chat record BEFORE processing so deduplicated uploads can link chat_ids[] cleanly
+    try:
+        create_chat(
+            chat_id=new_chat_id,
+            user_id=user_id,
+            title="New PDF Chat",
+            pdf_ids=[],
+        )
+    except PyMongoError as exc:
+        logger.error("Chat initialization before upload DB error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not initialize chat. Please try again.",
+        ) from exc
+
+    try:
+        result = process_single_pdf_upload(file, user_id, chat_id=new_chat_id)
+    except Exception:
+        try:
+            delete_chat(new_chat_id, user_id)
+        except Exception as cleanup_exc:
+            logger.warning("Rollback delete_chat failed for %s: %s", new_chat_id, cleanup_exc)
+        raise
+
     pdf_id = result["pdf_id"]
     document = result["document"]
 
     try:
-        new_chat = create_chat(
-            chat_id=new_chat_id,
-            user_id=user_id,
-            title=document.get("filename", "Untitled.pdf"),
-            pdf_ids=[pdf_id],
-        )
+        updated_chat, _ = add_pdf_ids_to_chat(new_chat_id, user_id, [pdf_id])
+        renamed = rename_chat(new_chat_id, user_id, document.get("filename", "Untitled.pdf"))
+        new_chat = renamed or updated_chat
     except PyMongoError as exc:
-        logger.error("Chat creation after upload DB error: %s", exc)
+        logger.error("Chat finalization after upload DB error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="PDF saved, but could not initialize chat.",
+            detail="PDF saved, but could not finalize chat.",
         ) from exc
+
+    if not new_chat:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="PDF saved, but could not load chat.",
+        )
 
     return {
         **result,

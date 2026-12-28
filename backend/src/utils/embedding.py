@@ -1,5 +1,6 @@
 import logging
 import math
+import threading
 import time
 from typing import Any
 
@@ -29,6 +30,7 @@ _RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RETRY_WAIT_SECONDS = 10.0
 
 _http_clients: dict[str, httpx.Client] = {}
+_client_lock = threading.Lock()
 
 
 class EmbeddingServiceError(Exception):
@@ -52,29 +54,35 @@ def _get_http_client(provider: str) -> httpx.Client:
     if existing is not None:
         return existing
 
-    if provider == "gemini":
-        if not GEMINI_API_KEY:
-            raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "x-goog-api-key": GEMINI_API_KEY,
-        }
-    else:
-        if not MISTRAL_API_KEY:
-            raise RuntimeError("MISTRAL_API_KEY environment variable is not set.")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {MISTRAL_API_KEY}",
-        }
+    with _client_lock:
+        existing = _http_clients.get(provider)
+        if existing is not None:
+            return existing
 
-    client = httpx.Client(
-        timeout=httpx.Timeout(AI_TIMEOUT_SECONDS, connect=10.0),
-        headers=headers,
-    )
-    _http_clients[provider] = client
-    return client
+        if provider == "gemini":
+            if not GEMINI_API_KEY:
+                raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": GEMINI_API_KEY,
+            }
+        else:
+            if not MISTRAL_API_KEY:
+                raise RuntimeError("MISTRAL_API_KEY environment variable is not set.")
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {MISTRAL_API_KEY}",
+            }
+
+        client = httpx.Client(
+            timeout=httpx.Timeout(AI_TIMEOUT_SECONDS, connect=10.0),
+            headers=headers,
+            follow_redirects=False,
+        )
+        _http_clients[provider] = client
+        return client
 
 
 def _build_batches(texts: list[str], provider: str = AI_PROVIDER) -> list[list[str]]:
@@ -120,7 +128,9 @@ def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
         retry_after = response.headers.get("Retry-After", "").strip()
         if retry_after:
             try:
-                return min(max(float(retry_after), 0.5), _MAX_RETRY_WAIT_SECONDS)
+                parsed = float(retry_after)
+                if math.isfinite(parsed):
+                    return min(max(parsed, 0.5), _MAX_RETRY_WAIT_SECONDS)
             except ValueError:
                 pass
     return min(1.5 * (2**attempt), _MAX_RETRY_WAIT_SECONDS)
@@ -130,13 +140,12 @@ def _map_http_error(provider: str, status_code: int) -> EmbeddingServiceError:
     if status_code == 402:
         return EmbeddingServiceError(
             502,
-            f"{provider.title()} API requires an active subscription or billing plan for embeddings.",
+            "AI embedding service requires an active billing plan on the server.",
         )
     if status_code in {401, 403}:
-        env_name = "GEMINI_API_KEY" if provider == "gemini" else "MISTRAL_API_KEY"
         return EmbeddingServiceError(
             502,
-            f"{provider.title()} API authentication failed. Please check {env_name} on the server.",
+            "AI embedding service authentication failed on the server.",
         )
     if status_code == 429:
         return EmbeddingServiceError(
@@ -144,10 +153,9 @@ def _map_http_error(provider: str, status_code: int) -> EmbeddingServiceError:
             "AI embedding service is rate-limited. Please wait a moment and try again.",
         )
     if status_code in {400, 404, 422}:
-        env_name = "GEMINI_EMBED_MODEL" if provider == "gemini" else "MISTRAL_EMBED_MODEL"
         return EmbeddingServiceError(
             502,
-            f"Embedding request was rejected by {provider.title()}. Please check {env_name}.",
+            "Embedding request was rejected by the AI service.",
         )
     return EmbeddingServiceError(
         502,
@@ -223,6 +231,33 @@ def _request_with_retry(
     raise EmbeddingServiceError(502, "Failed to process document embeddings. Please try again.")
 
 
+def _validate_vector(raw_values: Any, provider: str) -> list[float]:
+    if not isinstance(raw_values, list) or len(raw_values) != EMBEDDING_DIMENSIONS:
+        logger.error(
+            "%s embeddings returned invalid vector length: expected %d, got %s",
+            provider.title(),
+            EMBEDDING_DIMENSIONS,
+            len(raw_values) if isinstance(raw_values, list) else type(raw_values).__name__,
+        )
+        raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
+
+    vector: list[float] = []
+    for v in raw_values:
+        if isinstance(v, bool):
+            logger.error("%s embeddings returned boolean component in vector.", provider.title())
+            raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
+        try:
+            f = float(v)
+        except (TypeError, ValueError) as exc:
+            logger.error("%s embeddings returned non-numeric component in vector.", provider.title())
+            raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.") from exc
+        if not math.isfinite(f):
+            logger.error("%s embeddings returned non-finite component in vector.", provider.title())
+            raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
+        vector.append(f)
+    return vector
+
+
 def _embed_batch_gemini(batch: list[str], task_type: str) -> list[list[float]]:
     url = f"{_GEMINI_API_BASE}/{GEMINI_EMBED_MODEL}:batchEmbedContents"
     body = {
@@ -237,7 +272,7 @@ def _embed_batch_gemini(batch: list[str], task_type: str) -> list[list[float]]:
         ]
     }
     payload = _request_with_retry("gemini", GEMINI_EMBED_MODEL, url, body, len(batch))
-    embeddings = payload.get("embeddings")
+    embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
     if not isinstance(embeddings, list) or len(embeddings) != len(batch):
         logger.error(
             "Gemini embeddings returned unexpected payload: expected %d items, got %s",
@@ -247,16 +282,19 @@ def _embed_batch_gemini(batch: list[str], task_type: str) -> list[list[float]]:
         raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
 
     # Truncated Matryoshka vectors (e.g. 1024-dim from 3072-dim) should be L2-normalized for cosine search
-    return [
-        _l2_normalize([float(v) for v in item["values"]])
-        for item in embeddings
-    ]
+    results: list[list[float]] = []
+    for item in embeddings:
+        if not isinstance(item, dict):
+            logger.error("Gemini embeddings returned non-dict item: %s", type(item).__name__)
+            raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
+        results.append(_l2_normalize(_validate_vector(item.get("values"), "gemini")))
+    return results
 
 
 def _embed_batch_mistral(batch: list[str]) -> list[list[float]]:
     body = {"model": MISTRAL_EMBED_MODEL, "input": batch}
     payload = _request_with_retry("mistral", MISTRAL_EMBED_MODEL, _MISTRAL_EMBEDDINGS_URL, body, len(batch))
-    data = payload.get("data")
+    data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list) or len(data) != len(batch):
         logger.error(
             "Mistral embeddings returned unexpected payload: expected %d items, got %s",
@@ -265,8 +303,15 @@ def _embed_batch_mistral(batch: list[str]) -> list[list[float]]:
         )
         raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
 
-    sorted_items = sorted(enumerate(data), key=lambda pair: pair[1].get("index", pair[0]))
-    return [[float(v) for v in item["embedding"]] for _, item in sorted_items]
+    if not all(isinstance(item, dict) for item in data):
+        logger.error("Mistral embeddings returned non-dict item in response payload.")
+        raise EmbeddingServiceError(502, "AI embedding service returned an invalid response.")
+
+    sorted_items = sorted(
+        enumerate(data),
+        key=lambda pair: pair[1]["index"] if isinstance(pair[1].get("index"), int) else pair[0],
+    )
+    return [_validate_vector(item.get("embedding"), "mistral") for _, item in sorted_items]
 
 
 def create_embeddings(chunks: list[str]) -> list[list[float]]:

@@ -1,21 +1,46 @@
-from datetime import datetime, timezone
+import logging
+import math
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import certifi
 import gridfs
-from pymongo import ASCENDING, DESCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from src.config import MONGODB_DB_NAME, MONGODB_URI, MONGODB_VECTOR_INDEX
+from src.config import IS_PRODUCTION, MONGODB_DB_NAME, MONGODB_URI, MONGODB_VECTOR_INDEX
+
+logger = logging.getLogger(__name__)
 
 _client: MongoClient | None = None
+_client_lock = threading.Lock()
 _indexes_initialized = False
 _legacy_migrated_users: set[str] = set()
+_legacy_migration_lock = threading.Lock()
+_MAX_MIGRATED_CACHE_SIZE = 5000
+_DEFAULT_MESSAGES_LIMIT = 200
+_MAX_MESSAGES_LIMIT = 500
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _ensure_utc(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _normalize_email(email: str) -> str:
+    return (email or "").strip().lower()
 
 
 def _uses_tls(uri: str) -> bool:
@@ -23,21 +48,47 @@ def _uses_tls(uri: str) -> bool:
     return lowered.startswith("mongodb+srv://") or "tls=true" in lowered or "ssl=true" in lowered
 
 
+def _is_local_or_internal_uri(uri: str) -> bool:
+    try:
+        # Handle comma-separated replica set hosts by inspecting the authority portion
+        authority = uri.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0]
+        hosts_part = authority.rsplit("@", 1)[-1]
+        for entry in hosts_part.split(","):
+            host = urlsplit(f"//{entry.strip()}").hostname or ""
+            host_lower = host.lower()
+            if not host_lower:
+                continue
+            if host_lower in {"localhost", "127.0.0.1", "::1"}:
+                continue
+            if host_lower.endswith((".internal", ".local")) or "." not in host_lower:
+                continue
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def get_client() -> MongoClient:
     global _client
     if _client is None:
-        if not MONGODB_URI:
-            raise RuntimeError("MONGODB_URI environment variable is not set.")
-        client_kwargs: dict[str, Any] = {
-            "serverSelectionTimeoutMS": 10000,
-            "connectTimeoutMS": 10000,
-            "socketTimeoutMS": 25000,
-            "maxPoolSize": 20,
-            "minPoolSize": 1,
-        }
-        if _uses_tls(MONGODB_URI):
-            client_kwargs["tlsCAFile"] = certifi.where()
-        _client = MongoClient(MONGODB_URI, **client_kwargs)
+        with _client_lock:
+            if _client is None:
+                if not MONGODB_URI:
+                    raise RuntimeError("MONGODB_URI environment variable is not set.")
+                if IS_PRODUCTION and not _uses_tls(MONGODB_URI) and not _is_local_or_internal_uri(MONGODB_URI):
+                    logger.warning(
+                        "MONGODB_URI does not enable TLS in production. Use mongodb+srv:// or tls=true."
+                    )
+                client_kwargs: dict[str, Any] = {
+                    "serverSelectionTimeoutMS": 10000,
+                    "connectTimeoutMS": 10000,
+                    "socketTimeoutMS": 25000,
+                    "maxPoolSize": 20,
+                    "minPoolSize": 1,
+                }
+                if _uses_tls(MONGODB_URI):
+                    client_kwargs["tlsCAFile"] = certifi.where()
+                _client = MongoClient(MONGODB_URI, **client_kwargs)
     return _client
 
 
@@ -45,8 +96,10 @@ def get_db() -> Database:
     global _indexes_initialized
     db = get_client()[MONGODB_DB_NAME]
     if not _indexes_initialized:
-        _ensure_indexes(db)
-        _indexes_initialized = True
+        with _client_lock:
+            if not _indexes_initialized:
+                _ensure_indexes(db)
+                _indexes_initialized = True
     return db
 
 
@@ -70,6 +123,10 @@ def _ensure_indexes(db: Database) -> None:
     db["password_reset_tokens"].create_index([("token_hash", ASCENDING)], unique=True)
     db["password_reset_tokens"].create_index([("user_id", ASCENDING)])
     db["password_reset_tokens"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
+
+    # Login brute-force lockout & OTP send rate limits (TTL auto-cleanup)
+    db["login_attempts"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
+    db["otp_rate_limits"].create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
     # Documents, chats, chunks, messages (all strictly scoped by user_id + chat_ids membership)
     db["documents"].create_index([("pdf_id", ASCENDING)], unique=True)
@@ -181,9 +238,10 @@ def _serialize_message(msg: dict[str, Any]) -> dict[str, Any]:
 def create_user(user_id: str, email: str, name: str, password_hash: str) -> dict[str, Any]:
     db = get_db()
     now = _utc_now()
+    normalized_email = _normalize_email(email)
     user_doc = {
         "user_id": user_id,
-        "email": email,
+        "email": normalized_email,
         "name": name,
         "password_hash": password_hash,
         "created_at": now,
@@ -195,7 +253,7 @@ def create_user(user_id: str, email: str, name: str, password_hash: str) -> dict
 
 def get_user_by_email(email: str) -> dict[str, Any] | None:
     db = get_db()
-    return db["users"].find_one({"email": email}, {"_id": 0})
+    return db["users"].find_one({"email": _normalize_email(email)}, {"_id": 0})
 
 
 def get_user_by_id(user_id: str) -> dict[str, Any] | None:
@@ -222,6 +280,131 @@ def update_user_profile(user_id: str, name: str) -> dict[str, Any] | None:
         return_document=True,
     )
     return _serialize_user(user) if user else None
+
+
+# ---------- Login Brute-Force Lockout ----------
+
+def check_login_lockout(email: str) -> int:
+    normalized = _normalize_email(email)
+    if not normalized:
+        return 0
+    db = get_db()
+    doc = db["login_attempts"].find_one({"_id": normalized}, {"locked_until": 1})
+    if not doc:
+        return 0
+    locked_until = _ensure_utc(doc.get("locked_until"))
+    if locked_until is None:
+        return 0
+    remaining = (locked_until - _utc_now()).total_seconds()
+    return max(0, math.ceil(remaining)) if remaining > 0 else 0
+
+
+def record_failed_login(
+    email: str,
+    max_attempts: int = 8,
+    lockout_seconds: int = 900,
+) -> int:
+    normalized = _normalize_email(email)
+    if not normalized:
+        return 0
+    db = get_db()
+    now = _utc_now()
+    window_seconds = 900
+    window_cutoff = now - timedelta(seconds=window_seconds)
+    default_expires = now + timedelta(seconds=window_seconds + 60)
+    new_locked_until = now + timedelta(seconds=lockout_seconds)
+    locked_expires = new_locked_until + timedelta(seconds=60)
+
+    is_locked = {"$gt": [{"$ifNull": ["$locked_until", _UTC_EPOCH]}, now]}
+    is_expired = {"$lte": [{"$ifNull": ["$window_start", _UTC_EPOCH]}, window_cutoff]}
+
+    doc = None
+    for _ in range(2):
+        try:
+            doc = db["login_attempts"].find_one_and_update(
+                {"_id": normalized},
+                [
+                    {
+                        "$set": {
+                            "window_start": {
+                                "$cond": [
+                                    is_locked,
+                                    "$window_start",
+                                    {"$cond": [is_expired, now, "$window_start"]},
+                                ]
+                            },
+                            "attempts": {
+                                "$cond": [
+                                    is_locked,
+                                    {"$ifNull": ["$attempts", max_attempts]},
+                                    {
+                                        "$cond": [
+                                            is_expired,
+                                            1,
+                                            {"$add": [{"$ifNull": ["$attempts", 0]}, 1]},
+                                        ]
+                                    },
+                                ]
+                            },
+                            "locked_until": {
+                                "$cond": [is_locked, "$locked_until", "$$REMOVE"]
+                            },
+                        }
+                    },
+                    {
+                        "$set": {
+                            "locked_until": {
+                                "$cond": [
+                                    is_locked,
+                                    "$locked_until",
+                                    {
+                                        "$cond": [
+                                            {"$gte": ["$attempts", max_attempts]},
+                                            new_locked_until,
+                                            "$$REMOVE",
+                                        ]
+                                    },
+                                ]
+                            },
+                            "expires_at": {
+                                "$cond": [
+                                    is_locked,
+                                    {"$ifNull": ["$expires_at", locked_expires]},
+                                    {
+                                        "$cond": [
+                                            {"$gte": ["$attempts", max_attempts]},
+                                            locked_expires,
+                                            default_expires,
+                                        ]
+                                    },
+                                ]
+                            },
+                            "updated_at": now,
+                        }
+                    },
+                ],
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            break
+        except DuplicateKeyError:
+            continue
+
+    if not doc:
+        return 0
+    locked_until = _ensure_utc(doc.get("locked_until"))
+    if locked_until is None:
+        return 0
+    remaining = (locked_until - now).total_seconds()
+    return max(0, math.ceil(remaining)) if remaining > 0 else 0
+
+
+def clear_login_attempts(email: str) -> None:
+    normalized = _normalize_email(email)
+    if not normalized:
+        return
+    db = get_db()
+    db["login_attempts"].delete_one({"_id": normalized})
 
 
 # ---------- Sessions (7-day persistent login) ----------
@@ -270,6 +453,39 @@ def rotate_session_refresh_token(session_id: str, new_refresh_hash: str) -> bool
     return result.modified_count == 1
 
 
+def rotate_session_refresh_token_atomic(
+    session_id: str,
+    old_refresh_token_hash: str,
+    new_refresh_token_hash: str,
+) -> str:
+    db = get_db()
+    now = _utc_now()
+    result = db["sessions"].update_one(
+        {
+            "session_id": session_id,
+            "refresh_token_hash": old_refresh_token_hash,
+            "revoked": False,
+            "expires_at": {"$gt": now},
+        },
+        {"$set": {"refresh_token_hash": new_refresh_token_hash, "last_used_at": now}},
+    )
+    if result.modified_count == 1:
+        return "rotated"
+
+    active_session = db["sessions"].find_one(
+        {"session_id": session_id, "revoked": False, "expires_at": {"$gt": now}},
+        {"_id": 1},
+    )
+    if active_session:
+        db["sessions"].update_one(
+            {"session_id": session_id},
+            {"$set": {"revoked": True, "last_used_at": now}},
+        )
+        return "replay"
+
+    return "invalid"
+
+
 def revoke_session(session_id: str, user_id: str | None = None) -> bool:
     db = get_db()
     query: dict[str, Any] = {"session_id": session_id}
@@ -290,17 +506,107 @@ def revoke_all_user_sessions(user_id: str) -> int:
 
 # ---------- Password Reset OTPs & Tokens ----------
 
+def check_and_record_otp_send(
+    email: str,
+    cooldown_seconds: int,
+    max_per_hour: int,
+) -> tuple[bool, int]:
+    normalized = _normalize_email(email)
+    if not normalized:
+        return False, 60
+    if max_per_hour <= 0:
+        return False, 3600
+
+    db = get_db()
+    now = _utc_now()
+    hour_seconds = 3600
+    hour_cutoff = now - timedelta(seconds=hour_seconds)
+    expires_at = now + timedelta(seconds=hour_seconds + 60)
+
+    and_conditions: list[dict[str, Any]] = [
+        {
+            "$or": [
+                {"window_start": {"$exists": False}},
+                {"window_start": {"$lte": hour_cutoff}},
+                {"hourly_count": {"$lt": max_per_hour}},
+            ]
+        }
+    ]
+    if cooldown_seconds > 0:
+        cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
+        and_conditions.append(
+            {
+                "$or": [
+                    {"last_sent_at": {"$exists": False}},
+                    {"last_sent_at": {"$lte": cooldown_cutoff}},
+                ]
+            }
+        )
+
+    is_window_expired = {"$lte": [{"$ifNull": ["$window_start", _UTC_EPOCH]}, hour_cutoff]}
+    allowed_filter: dict[str, Any] = {"_id": normalized, "$and": and_conditions}
+
+    for _ in range(2):
+        try:
+            db["otp_rate_limits"].find_one_and_update(
+                allowed_filter,
+                [
+                    {
+                        "$set": {
+                            "window_start": {"$cond": [is_window_expired, now, "$window_start"]},
+                            "hourly_count": {
+                                "$cond": [
+                                    is_window_expired,
+                                    1,
+                                    {"$add": [{"$ifNull": ["$hourly_count", 0]}, 1]},
+                                ]
+                            },
+                            "last_sent_at": now,
+                            "expires_at": expires_at,
+                        }
+                    }
+                ],
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            return True, 0
+        except DuplicateKeyError:
+            existing = db["otp_rate_limits"].find_one({"_id": normalized})
+            if not existing:
+                continue
+            retry_after = 0
+            last_sent_at = _ensure_utc(existing.get("last_sent_at"))
+            if cooldown_seconds > 0 and last_sent_at is not None:
+                cd_rem = cooldown_seconds - (now - last_sent_at).total_seconds()
+                if cd_rem > 0:
+                    retry_after = max(retry_after, math.ceil(cd_rem))
+            window_start = _ensure_utc(existing.get("window_start"))
+            hourly_count = int(existing.get("hourly_count", 0))
+            if (
+                window_start is not None
+                and (now - window_start).total_seconds() < hour_seconds
+                and hourly_count >= max_per_hour
+            ):
+                hr_rem = hour_seconds - (now - window_start).total_seconds()
+                if hr_rem > 0:
+                    retry_after = max(retry_after, math.ceil(hr_rem))
+            if retry_after > 0:
+                return False, retry_after
+
+    return False, max(1, cooldown_seconds)
+
+
 def count_recent_otps(email: str, since: datetime) -> int:
     db = get_db()
     return db["password_reset_otps"].count_documents(
-        {"email": email, "created_at": {"$gte": since}}
+        {"email": _normalize_email(email), "created_at": {"$gte": since}}
     )
 
 
 def get_latest_otp(email: str) -> dict[str, Any] | None:
     db = get_db()
     return db["password_reset_otps"].find_one(
-        {"email": email},
+        {"email": _normalize_email(email)},
         {"_id": 0},
         sort=[("created_at", DESCENDING)],
     )
@@ -309,31 +615,34 @@ def get_latest_otp(email: str) -> dict[str, Any] | None:
 def get_active_password_reset_otp(email: str) -> dict[str, Any] | None:
     db = get_db()
     return db["password_reset_otps"].find_one(
-        {"email": email, "used": False},
+        {"email": _normalize_email(email), "used": False},
         {"_id": 0},
         sort=[("created_at", DESCENDING)],
     )
 
 
 def create_password_reset_otp(
-    otp_id: str,
-    user_id: str,
     email: str,
+    user_id: str,
     otp_hash: str,
     expires_at: datetime,
     ip_address: str = "",
-) -> dict[str, Any]:
+    otp_id: str | None = None,
+    invalidate_previous: bool = True,
+) -> str:
     db = get_db()
     now = _utc_now()
-    # Invalidate any older unused OTPs for this account so only the latest code works
-    db["password_reset_otps"].update_many(
-        {"user_id": user_id, "used": False},
-        {"$set": {"used": True, "invalidated_at": now}},
-    )
+    normalized_email = _normalize_email(email)
+    resolved_otp_id = otp_id or str(uuid.uuid4())
+    if invalidate_previous:
+        db["password_reset_otps"].update_many(
+            {"email": normalized_email, "used": False},
+            {"$set": {"used": True, "invalidated_at": now}},
+        )
     doc = {
-        "otp_id": otp_id,
+        "otp_id": resolved_otp_id,
         "user_id": user_id,
-        "email": email,
+        "email": normalized_email,
         "otp_hash": otp_hash,
         "attempts": 0,
         "used": False,
@@ -342,7 +651,20 @@ def create_password_reset_otp(
         "expires_at": expires_at,
     }
     db["password_reset_otps"].insert_one(doc)
-    return doc
+    return resolved_otp_id
+
+
+def invalidate_other_password_reset_otps(email: str, keep_otp_id: str) -> None:
+    db = get_db()
+    now = _utc_now()
+    db["password_reset_otps"].update_many(
+        {
+            "email": _normalize_email(email),
+            "otp_id": {"$ne": keep_otp_id},
+            "used": False,
+        },
+        {"$set": {"used": True, "invalidated_at": now}},
+    )
 
 
 def delete_password_reset_otp(otp_id: str) -> None:
@@ -350,30 +672,47 @@ def delete_password_reset_otp(otp_id: str) -> None:
     db["password_reset_otps"].delete_one({"otp_id": otp_id})
 
 
-def increment_otp_attempts(otp_id: str, max_attempts: int) -> int:
+def increment_otp_attempts(otp_id: str, max_attempts: int) -> dict[str, Any] | None:
     db = get_db()
-    updated = db["password_reset_otps"].find_one_and_update(
-        {"otp_id": otp_id, "used": False},
-        {"$inc": {"attempts": 1}},
-        projection={"_id": 0, "attempts": 1},
-        return_document=True,
-    )
-    attempts = int(updated.get("attempts", 0)) if updated else max_attempts
-    if attempts >= max_attempts:
-        db["password_reset_otps"].update_one(
-            {"otp_id": otp_id},
-            {"$set": {"used": True, "locked_at": _utc_now()}},
-        )
-    return attempts
-
-
-def consume_password_reset_otp(otp_id: str) -> dict[str, Any] | None:
-    db = get_db()
+    now = _utc_now()
     return db["password_reset_otps"].find_one_and_update(
-        {"otp_id": otp_id, "used": False},
-        {"$set": {"used": True, "verified_at": _utc_now()}},
+        {
+            "otp_id": otp_id,
+            "used": False,
+            "expires_at": {"$gt": now},
+            "attempts": {"$lt": max_attempts},
+        },
+        [
+            {"$set": {"attempts": {"$add": [{"$ifNull": ["$attempts", 0]}, 1]}}},
+            {
+                "$set": {
+                    "used": {"$gte": ["$attempts", max_attempts]},
+                    "locked_at": {
+                        "$cond": [{"$gte": ["$attempts", max_attempts]}, now, "$$REMOVE"]
+                    },
+                }
+            },
+        ],
         projection={"_id": 0},
-        return_document=True,
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def consume_password_reset_otp(otp_id: str, max_attempts: int | None = None) -> dict[str, Any] | None:
+    db = get_db()
+    now = _utc_now()
+    query: dict[str, Any] = {
+        "otp_id": otp_id,
+        "used": False,
+        "expires_at": {"$gt": now},
+    }
+    if max_attempts is not None:
+        query["attempts"] = {"$lte": max_attempts}
+    return db["password_reset_otps"].find_one_and_update(
+        query,
+        {"$set": {"used": True, "verified_at": now}},
+        projection={"_id": 0},
+        return_document=ReturnDocument.AFTER,
     )
 
 
@@ -594,8 +933,11 @@ def delete_pdf_file(user_id: str, chat_id: str, pdf_id: str) -> None:
         db,
         {
             "metadata.user_id": user_id,
-            "metadata.chat_id": chat_id,
             "metadata.pdf_id": pdf_id,
+            "$or": [
+                {"metadata.chat_ids": chat_id},
+                {"metadata.chat_id": chat_id},
+            ],
         },
     )
 
@@ -604,7 +946,13 @@ def delete_chat_pdf_files(user_id: str, chat_id: str) -> None:
     db = get_db()
     _delete_gridfs_matching(
         db,
-        {"metadata.user_id": user_id, "metadata.chat_id": chat_id},
+        {
+            "metadata.user_id": user_id,
+            "$or": [
+                {"metadata.chat_ids": chat_id},
+                {"metadata.chat_id": chat_id},
+            ],
+        },
     )
 
 
@@ -668,7 +1016,7 @@ def rename_document(pdf_id: str, user_id: str, filename: str) -> dict[str, Any] 
     db = get_db()
     doc = db["documents"].find_one_and_update(
         {"pdf_id": pdf_id, "user_id": user_id},
-        {"$set": {"filename": filename}},
+        {"$set": {"filename": filename, "updated_at": _utc_now()}},
         projection={"_id": 0},
         return_document=True,
     )
@@ -702,7 +1050,7 @@ def delete_document(pdf_id: str, user_id: str) -> bool:
     db["messages"].delete_many({"pdf_id": pdf_id, "user_id": user_id, "chat_id": {"$exists": False}})
     db["chats"].update_many(
         {"user_id": user_id, "pdf_ids": pdf_id},
-        {"$pull": {"pdf_ids": pdf_id}},
+        {"$pull": {"pdf_ids": pdf_id}, "$set": {"updated_at": _utc_now()}},
     )
     result = db["documents"].delete_one({"pdf_id": pdf_id, "user_id": user_id})
     return result.deleted_count == 1
@@ -746,8 +1094,9 @@ def _serialize_chat(
 
 def _ensure_legacy_chats_for_user(user_id: str) -> None:
     """Lazily promotes pre-existing single-PDF documents into `chats` once per user without resurrecting deleted chats."""
-    if user_id in _legacy_migrated_users:
-        return
+    with _legacy_migration_lock:
+        if user_id in _legacy_migrated_users:
+            return
     db = get_db()
     legacy_docs = list(
         db["documents"].find(
@@ -791,7 +1140,10 @@ def _ensure_legacy_chats_for_user(user_id: str) -> None:
             {"pdf_id": pdf_id, "user_id": user_id},
             {"$set": doc_update},
         )
-    _legacy_migrated_users.add(user_id)
+    with _legacy_migration_lock:
+        if len(_legacy_migrated_users) >= _MAX_MIGRATED_CACHE_SIZE:
+            _legacy_migrated_users.clear()
+        _legacy_migrated_users.add(user_id)
 
 
 def _get_documents_map(
@@ -874,49 +1226,83 @@ def _link_pdf_to_chat_docs(db: Database, user_id: str, chat_id: str, pdf_id: str
 
 
 def _unlink_pdf_from_chat_docs(db: Database, user_id: str, chat_id: str, pdf_id: str) -> bool:
-    """Removes `chat_id` from a PDF's references. Permanently deletes the PDF ONLY if no chat uses it anymore."""
-    existing_doc = db["documents"].find_one(
-        {"user_id": user_id, "pdf_id": pdf_id},
-        {"_id": 0, "chat_id": 1, "chat_ids": 1},
+    """Atomically removes `chat_id` from a PDF's references. Deletes the PDF ONLY if `chat_ids` becomes empty."""
+    # Seed chat_ids[] on legacy single-chat documents that haven't been upgraded yet
+    db["documents"].update_one(
+        {"user_id": user_id, "pdf_id": pdf_id, "chat_ids": {"$exists": False}},
+        [
+            {
+                "$set": {
+                    "chat_ids": {
+                        "$cond": [{"$ifNull": ["$chat_id", False]}, ["$chat_id"], []]
+                    }
+                }
+            }
+        ],
     )
-    if not existing_doc:
+
+    updated_doc = db["documents"].find_one_and_update(
+        {"user_id": user_id, "pdf_id": pdf_id},
+        [
+            {
+                "$set": {
+                    "chat_ids": {
+                        "$filter": {
+                            "input": {"$ifNull": ["$chat_ids", []]},
+                            "as": "cid",
+                            "cond": {"$ne": ["$$cid", chat_id]},
+                        }
+                    },
+                    "legacy_chat_migrated": True,
+                }
+            },
+            {"$set": {"chat_id": {"$arrayElemAt": ["$chat_ids", 0]}}},
+        ],
+        projection={"_id": 0, "chat_ids": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated_doc:
         return False
 
-    remaining_chat_ids = [cid for cid in _extract_chat_ids(existing_doc) if cid != chat_id]
-    if not remaining_chat_ids:
+    # Conditional atomic delete: succeeds ONLY if no concurrent attach added a chat_id in between
+    deleted_doc = db["documents"].find_one_and_delete(
+        {"user_id": user_id, "pdf_id": pdf_id, "chat_ids": {"$size": 0}},
+        projection={"_id": 1},
+    )
+    if deleted_doc:
         _delete_gridfs_matching(
             db,
             {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
         )
         db["chunks"].delete_many({"user_id": user_id, "pdf_id": pdf_id})
-        db["documents"].delete_one({"user_id": user_id, "pdf_id": pdf_id})
         return True
 
-    new_primary_chat = remaining_chat_ids[0]
-    db["documents"].update_one(
-        {"user_id": user_id, "pdf_id": pdf_id},
-        {
-            "$set": {
-                "chat_ids": remaining_chat_ids,
-                "chat_id": new_primary_chat,
-                "legacy_chat_migrated": True,
-            }
-        },
-    )
+    remaining = updated_doc.get("chat_ids") or []
+    if not remaining:
+        current = db["documents"].find_one(
+            {"user_id": user_id, "pdf_id": pdf_id},
+            {"_id": 0, "chat_ids": 1},
+        )
+        remaining = (current or {}).get("chat_ids") or []
+    new_primary = remaining[0] if remaining else None
+
     db["chunks"].update_many(
         {"user_id": user_id, "pdf_id": pdf_id},
-        {
-            "$pull": {"chat_ids": chat_id},
-            "$set": {"chat_id": new_primary_chat},
-        },
+        {"$pull": {"chat_ids": chat_id}},
     )
     db["pdf_files.files"].update_many(
         {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id},
-        {
-            "$pull": {"metadata.chat_ids": chat_id},
-            "$set": {"metadata.chat_id": new_primary_chat},
-        },
+        {"$pull": {"metadata.chat_ids": chat_id}},
     )
+    if new_primary:
+        db["chunks"].update_many(
+            {"user_id": user_id, "pdf_id": pdf_id, "chat_id": chat_id},
+            {"$set": {"chat_id": new_primary}},
+        )
+        db["pdf_files.files"].update_many(
+            {"metadata.user_id": user_id, "metadata.pdf_id": pdf_id, "metadata.chat_id": chat_id},
+            {"$set": {"metadata.chat_id": new_primary}},
+        )
     return False
 
 
@@ -1014,7 +1400,7 @@ def rename_chat(chat_id: str, user_id: str, title: str) -> dict[str, Any] | None
     db = get_db()
     chat = db["chats"].find_one_and_update(
         {"chat_id": chat_id, "user_id": user_id},
-        {"$set": {"title": title}},
+        {"$set": {"title": title, "updated_at": _utc_now()}},
         projection={"_id": 0},
         return_document=True,
     )
@@ -1161,12 +1547,18 @@ def save_chat_message_pair(
 
 def get_chat_messages(chat_id: str, user_id: str, limit: int | None = None) -> list[dict[str, Any]]:
     db = get_db()
-    query = db["messages"].find({"chat_id": chat_id, "user_id": user_id}, {"_id": 0})
-    if limit is not None and limit > 0:
-        docs = list(query.sort("created_at", DESCENDING).limit(limit))
-        docs.reverse()
-    else:
-        docs = list(query.sort("created_at", ASCENDING))
+    effective_limit = (
+        _DEFAULT_MESSAGES_LIMIT
+        if limit is None or limit <= 0
+        else min(limit, _MAX_MESSAGES_LIMIT)
+    )
+    docs = list(
+        db["messages"]
+        .find({"chat_id": chat_id, "user_id": user_id}, {"_id": 0})
+        .sort("created_at", DESCENDING)
+        .limit(effective_limit)
+    )
+    docs.reverse()
     return [_serialize_message(doc) for doc in docs]
 
 
@@ -1206,10 +1598,16 @@ def save_message_pair(
 
 def get_messages(pdf_id: str, user_id: str, limit: int | None = None) -> list[dict[str, Any]]:
     db = get_db()
-    query = db["messages"].find({"pdf_id": pdf_id, "user_id": user_id}, {"_id": 0})
-    if limit is not None and limit > 0:
-        docs = list(query.sort("created_at", DESCENDING).limit(limit))
-        docs.reverse()
-    else:
-        docs = list(query.sort("created_at", ASCENDING))
+    effective_limit = (
+        _DEFAULT_MESSAGES_LIMIT
+        if limit is None or limit <= 0
+        else min(limit, _MAX_MESSAGES_LIMIT)
+    )
+    docs = list(
+        db["messages"]
+        .find({"pdf_id": pdf_id, "user_id": user_id}, {"_id": 0})
+        .sort("created_at", DESCENDING)
+        .limit(effective_limit)
+    )
+    docs.reverse()
     return [_serialize_message(doc) for doc in docs]
